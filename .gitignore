@@ -52,3 +52,6 @@ electrum/*.so.*
 electrum/*.dll
 electrum/*.dylib
 contrib/osx/*.dylib
+
+# default output of contrib/checkpoint_generator.py
+/checkpoints_output.json
