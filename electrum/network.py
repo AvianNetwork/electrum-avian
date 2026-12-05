@@ -266,6 +266,16 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
 
     LOGGING_SHORTCUT = 'n'
 
+    # How long to leave a server alone after it cut us off for excessive
+    # resource usage. ElectrumX decays retained per-client cost at
+    # cost_hard_limit/3600 units per second (~28/s at its default limit of
+    # 100k), and one 2016-header chunk costs ~645 units at its default
+    # BANDWIDTH_UNIT_COST of 500. So 60s buys back only ~2-3 chunks and 600s
+    # ~26: enough to make progress without spinning, and the ceiling matches
+    # _max_retry_delay_normal.
+    RESOURCE_LIMIT_BACKOFF_INIT = 60
+    RESOURCE_LIMIT_BACKOFF_MAX = 600
+
     taskgroup: Optional[OldTaskGroup]
     interface: Optional[Interface]
     interfaces: Dict[ServerAddr, Interface]
@@ -791,6 +801,17 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
         if not interface: return
         if interface.server == self.default_server:
             self._set_status(ConnectionState.DISCONNECTED)
+        if interface.disconnected_due_to_resource_limit:
+            # Don't hammer a server that just told us it is out of budget for us.
+            # ElectrumX decays retained per-IP cost at cost_hard_limit/3600 units
+            # per second, so a retry inside a few seconds is certain to fail again.
+            delay = self._penalize_addr(
+                interface.server,
+                init_delay=self.RESOURCE_LIMIT_BACKOFF_INIT,
+                max_delay=self.RESOURCE_LIMIT_BACKOFF_MAX,
+            )
+            self.logger.info(
+                f"not retrying {interface.server} for {delay:.0f}s (rate-limited)")
         await self._close_interface(interface)
         util.trigger_callback('network_updated')
 

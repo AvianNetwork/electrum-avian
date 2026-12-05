@@ -2025,6 +2025,11 @@ class NetworkRetryManager(Generic[_NetAddrType]):
         init_retry_delay_urgent: float = None,
     ):
         self._last_tried_addr = {}  # type: Dict[_NetAddrType, Tuple[float, int]]  # (unix ts, num_attempts)
+        # addr -> (unix ts to wait until, num_penalties); for servers that explicitly
+        # told us to back off. Kept separate from _last_tried_addr because a
+        # successful connection resets that, and "we connected fine" does not mean
+        # "the server is willing to serve us again".
+        self._penalty_box = {}  # type: Dict[_NetAddrType, Tuple[float, int]]
 
         # note: these all use "seconds" as unit
         if max_retry_delay_urgent is None:
@@ -2046,11 +2051,31 @@ class NetworkRetryManager(Generic[_NetAddrType]):
     def _on_connection_successfully_established(self, addr: _NetAddrType) -> None:
         self._last_tried_addr[addr] = time.time(), 0
 
+    def _penalize_addr(
+        self, addr: _NetAddrType, *, init_delay: float, max_delay: float
+    ) -> float:
+        """Refuse to retry addr for a while, regardless of attempt count.
+
+        For when a server explicitly tells us to back off. Doubles on each
+        repeat so a server we keep annoying gets left alone for longer.
+        Returns the delay applied, in seconds.
+        """
+        _, num_penalties = self._penalty_box.get(addr, (0, 0))
+        delay = min(max_delay, init_delay * 2 ** num_penalties)
+        until = time.time() + delay
+        prev_until, _ = self._penalty_box.get(addr, (0, 0))
+        self._penalty_box[addr] = max(prev_until, until), num_penalties + 1
+        return delay
+
     def _can_retry_addr(
         self, addr: _NetAddrType, *, now: float = None, urgent: bool = False
     ) -> bool:
         if now is None:
             now = time.time()
+        penalty_until, _ = self._penalty_box.get(addr, (0, 0))
+        if now < penalty_until:
+            # server told us to back off; the urgent fast-retry path does not apply
+            return False
         last_time, num_attempts = self._last_tried_addr.get(addr, (0, 0))
         if urgent:
             max_delay = self._max_retry_delay_urgent
@@ -2077,6 +2102,7 @@ class NetworkRetryManager(Generic[_NetAddrType]):
 
     def _clear_addr_retry_times(self) -> None:
         self._last_tried_addr.clear()
+        self._penalty_box.clear()
 
 
 class MySocksProxy(aiorpcx.SOCKSProxy):

@@ -374,6 +374,9 @@ class Interface(Logger):
     def __init__(self, *, network: 'Network', server: ServerAddr, proxy: Optional[dict]):
         self.ready = network.asyncio_loop.create_future()
         self.got_disconnected = asyncio.Event()
+        # set when the server cut us off for using too many of its resources,
+        # so Network can back off instead of reconnecting immediately
+        self.disconnected_due_to_resource_limit = False
         self.server = server
         Logger.__init__(self)
         assert network.config.path
@@ -716,6 +719,15 @@ class Interface(Logger):
                     JSONRPC.METHOD_NOT_FOUND,
                     JSONRPC.INTERNAL_ERROR,
                 ):
+                    if e.code in (JSONRPC.EXCESSIVE_RESOURCE_USAGE, JSONRPC.SERVER_BUSY):
+                        # ElectrumX accounts for session cost per client IP and
+                        # retains it across sessions, so reconnecting gets no fresh
+                        # budget. Tell Network to leave this server alone for a bit.
+                        self.disconnected_due_to_resource_limit = True
+                        self.logger.warning(
+                            f"server is rate-limiting us ({e.message!r}). This usually means "
+                            f"we asked for more block headers than its per-client budget "
+                            f"allows. Backing off; sync will resume more slowly.")
                     log_level = logging.WARNING if self.is_main_server() else logging.INFO
                     raise GracefulDisconnect(e, log_level=log_level) from e
                 raise
