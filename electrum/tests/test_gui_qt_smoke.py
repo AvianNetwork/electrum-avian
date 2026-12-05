@@ -36,6 +36,16 @@ if HAVE_QT and not os.environ.get('DISPLAY') and os.environ.get('QT_QPA_PLATFORM
 SEED = 'bitter grass shiver impose acquire brush forget axis eager alone wine silver'
 
 
+def _make_tx(addr: str):
+    """An unsigned tx paying `addr`, enough to drive get_tx_info()/can_sign()."""
+    from electrum.transaction import (
+        PartialTransaction, PartialTxInput, PartialTxOutput, TxOutpoint)
+    txin = PartialTxInput(prevout=TxOutpoint(txid=bytes(32), out_idx=0))
+    txin._trusted_value_sats = 100_000
+    txout = PartialTxOutput.from_address_and_value(addr, 50_000)
+    return PartialTransaction.from_io([txin], [txout], locktime=0)
+
+
 @unittest.skipUnless(HAVE_QT, "PyQt5 not installed")
 class TestQtGuiSmoke(unittest.TestCase):
     """One test: setup costs several seconds, so everything runs in sequence."""
@@ -110,6 +120,10 @@ class TestQtGuiSmoke(unittest.TestCase):
 
                     from electrum.gui.qt.settings_dialog import SettingsDialog
                     SettingsDialog(window, config)
+
+                    # The tx dialog reaches wallet.get_tx_info(), which called a
+                    # deleted swap helper; nothing above this line goes near it.
+                    window.show_transaction(_make_tx(addr))
 
                     # listener bodies only run when the event fires
                     util.trigger_callback('wallet_updated', wallet)
