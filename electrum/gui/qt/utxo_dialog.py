@@ -137,9 +137,18 @@ class UTXODialog(WindowModalDialog):
 
         # recursively build the tree
         print_ascii_tree(txid, '', False, False)
-        msg = _("This UTXO has {} parent transactions in your wallet.").format(num_parents)
+        # A bounded traversal reports a floor, not a count; say so rather
+        # than stating a number that is quietly wrong.
+        incomplete = self.wallet.is_tx_parents_incomplete(txid)
+        if incomplete:
+            msg = _("This UTXO has at least {} parent transactions in your wallet.").format(num_parents)
+        else:
+            msg = _("This UTXO has {} parent transactions in your wallet.").format(num_parents)
         if self.num_reuse:
             msg += '\n' + _('This does not include transactions that are downstream of address reuse.')
+        if incomplete:
+            msg += '\n' + _('This history is too large to trace in full, so some '
+                            'parents and some address reuse are not shown.')
         self.stats_label.setText(msg)
         self.txo_color_parent.legend_label.setVisible(True)
         self.txo_color_uncle.legend_label.setVisible(bool(self.num_reuse))

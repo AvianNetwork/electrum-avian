@@ -341,7 +341,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         self.lock = self.adb.lock
         self.transaction_lock = self.adb.transaction_lock
         self._last_full_history = None
+        # txid -> (parents, uncles, whether address reuse was fully scanned)
         self._tx_parents_cache = {}
+        # address -> get_addr_io(address)[1]; see _get_addr_sent()
+        self._addr_sent_cache = {}
+        # txids whose ancestry we could not walk in full, so the parent count
+        # for them is not known rather than being zero
+        self._tx_parents_incomplete = set()  # type: Set[str]
 
         self.taskgroup = OldTaskGroup()
 
@@ -442,6 +448,8 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     def clear_tx_parents_cache(self):
         with self.lock, self.transaction_lock:
             self._tx_parents_cache.clear()
+            self._addr_sent_cache.clear()
+            self._tx_parents_incomplete.clear()
             self._num_parents.clear()
             self._last_full_history = None
 
@@ -878,12 +886,90 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             is_related_to_wallet=is_relevant,
         )
 
+    # Bounds on ancestry traversal. An "uncle" is an earlier spend from an
+    # address that a transaction also spends from, i.e. address reuse, and
+    # finding them is O(number of spends from that address) for every input of
+    # every transaction reached. On a wallet that spends from one address over
+    # and over, every spend is an uncle of every later one, so the graph is
+    # O(n^2) in both time and memory: a mining wallet with a single address and
+    # ~15k payouts hung the GUI indefinitely, because drawing one UTXO row
+    # started a walk over the whole wallet. Past these bounds the answer is
+    # reported as unknown rather than approximated.
+    TX_PARENTS_MAX_NODES = 10_000
+    TX_PARENTS_MAX_REUSE_SCAN = 1_000
+
     def get_num_parents(self, txid: str) -> Optional[int]:
         if not self.is_up_to_date():
             return
         if txid not in self._num_parents:
-            self._num_parents[txid] = len(self.get_tx_parents(txid))
+            num = len(self.get_tx_parents(txid))
+            # None, not a wrong number, if the walk was cut short
+            self._num_parents[txid] = None if txid in self._tx_parents_incomplete else num
         return self._num_parents[txid]
+
+    def is_tx_parents_incomplete(self, txid: str) -> bool:
+        """Whether the last get_tx_parents(txid) had to stop short of the end.
+
+        True means its parent count is a lower bound and some address reuse
+        went unexamined, so callers should not present either as exact.
+        """
+        return txid in self._tx_parents_incomplete
+
+    def _get_addr_sent(self, addr: str) -> Dict[str, Tuple[str, int, int]]:
+        """get_addr_io(addr)[1], cached until clear_tx_parents_cache().
+
+        get_addr_io rebuilds both of its dicts by walking the address's entire
+        history, so calling it once per input of every transaction in a
+        traversal is quadratic on its own.
+        """
+        sent = self._addr_sent_cache.get(addr)
+        if sent is None:
+            sent = self.adb.get_addr_io(addr)[1]
+            self._addr_sent_cache[addr] = sent
+        return sent
+
+    def _get_tx_edges(self, txid: str) -> Optional[Tuple[List[str], List[str], bool]]:
+        """This transaction's own (parents, uncles, reuse_fully_scanned).
+
+        None if the transaction is not in the db. Memoised by caller.
+        """
+        tx = self.adb.get_transaction(txid)
+        if tx is None:
+            return None
+        parents = []  # type: List[str]
+        uncles = []   # type: List[str]
+        complete = True
+        for txin in tx.inputs():
+            parents.append(txin.prevout.txid.hex())
+            # detect address reuse
+            addr = self.adb.get_txin_address(txin)
+            if addr is None:
+                continue
+            sent = self._get_addr_sent(addr)
+            if len(sent) <= 1:
+                continue
+            if len(sent) > self.TX_PARENTS_MAX_REUSE_SCAN:
+                # Every spend from an address this heavily reused is already
+                # linked to every other one, which is the whole of what this
+                # scan would report, and it would cost O(len(sent)) here.
+                complete = False
+                continue
+            prevout_str = txin.prevout.to_str()
+            mine = sent.get(prevout_str)
+            if mine is None:
+                continue
+            my_txid, my_height, my_pos = mine
+            assert my_txid == txid
+            for k, v in sent.items():
+                if k == prevout_str:
+                    continue
+                reuse_txid, reuse_height, reuse_pos = v
+                if reuse_height <= 0:  # exclude not-yet-mined (we need topological ordering)
+                    continue
+                if (reuse_height, reuse_pos) < (my_height, my_pos):
+                    uncle_txid, uncle_index = k.split(':')
+                    uncles.append(uncle_txid)
+        return parents, uncles, complete
 
     def get_tx_parents(self, txid: str) -> Dict[str, Tuple[List[str], List[str]]]:
         """
@@ -896,45 +982,42 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 # We don't care about assets because this is
                 # A information leak test
                 self._last_full_history = {k[0]: v for k, v in self.get_full_history(None).items()}
-                # populate cache in chronological order (confirmed tx only)
-                # todo: get_full_history should return unconfirmed tx topologically sorted
-                for _txid, tx_item in self._last_full_history.items():
-                    if tx_item['height'] > 0:
-                        self.get_tx_parents(_txid)
-
-            result = self._tx_parents_cache.get(txid, None)
-            if result is not None:
-                return result
+            history = self._last_full_history
+            # Iterative, so depth is bounded by the heap rather than by the
+            # recursion limit, and so each transaction's edges can be cached
+            # on their own instead of every transaction caching a copy of its
+            # whole ancestor set.
             result = {}   # type: Dict[str, Tuple[List[str], List[str]]]
-            parents = []  # type: List[str]
-            uncles = []   # type: List[str]
-            tx = self.adb.get_transaction(txid)
-            assert tx, f"cannot find {txid} in db"
-            for i, txin in enumerate(tx.inputs()):
-                _txid = txin.prevout.txid.hex()
-                parents.append(_txid)
-                # detect address reuse
-                addr = self.adb.get_txin_address(txin)
-                if addr is None:
+            complete = True
+            budget = self.TX_PARENTS_MAX_NODES
+            stack = [txid]
+            while stack:
+                _txid = stack.pop()
+                if _txid in result:
                     continue
-                received, sent = self.adb.get_addr_io(addr)
-                if len(sent) > 1:
-                    my_txid, my_height, my_pos = sent[txin.prevout.to_str()]
-                    assert my_txid == txid
-                    for k, v in sent.items():
-                        if k != txin.prevout.to_str():
-                            reuse_txid, reuse_height, reuse_pos = v
-                            if reuse_height <= 0:  # exclude not-yet-mined (we need topological ordering)
-                                continue
-                            if (reuse_height, reuse_pos) < (my_height, my_pos):
-                                uncle_txid, uncle_index = k.split(':')
-                                uncles.append(uncle_txid)
-
-            for _txid in parents + uncles:
-                if _txid in self._last_full_history.keys():
-                    result.update(self.get_tx_parents(_txid))
-            result[txid] = parents, uncles
-            self._tx_parents_cache[txid] = result
+                if budget <= 0:
+                    complete = False
+                    break
+                budget -= 1
+                edges = self._tx_parents_cache.get(_txid)
+                if edges is None:
+                    edges = self._get_tx_edges(_txid)
+                    if edges is None:
+                        # a known ancestor we hold no transaction for: nothing
+                        # to walk through it, but the tx asked about must exist
+                        assert _txid != txid, f"cannot find {txid} in db"
+                        continue
+                    self._tx_parents_cache[_txid] = edges
+                parents, uncles, reuse_scanned = edges
+                complete &= reuse_scanned
+                result[_txid] = (parents, uncles)
+                for parent_txid in parents + uncles:
+                    if parent_txid not in result and parent_txid in history:
+                        stack.append(parent_txid)
+            if complete:
+                self._tx_parents_incomplete.discard(txid)
+            else:
+                self._tx_parents_incomplete.add(txid)
             return result
 
     def get_assets_in_mempool(self):
