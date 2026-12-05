@@ -34,12 +34,10 @@ from PyQt5.QtWidgets import QAbstractItemView, QMenu, QLabel, QHBoxLayout
 from electrum.i18n import _
 from electrum.bitcoin import is_address
 from electrum.transaction import PartialTxInput, PartialTxOutput
-from electrum.lnutil import MIN_FUNDING_SAT
 from electrum.util import profiler
 
 from .util import ColorScheme, MONOSPACE_FONT, EnterButton
 from .my_treeview import MyTreeView
-from .new_channel_dialog import NewChannelDialog
 
 if TYPE_CHECKING:
     from .main_window import ElectrumWindow
@@ -225,45 +223,6 @@ class UTXOList(MyTreeView):
         if not all([prevout_str in utxo_set for prevout_str in self._spend_set]):
             self._spend_set.clear()
 
-    def can_swap_coins(self, coins):
-        # fixme: min and max_amounts are known only after first request
-        if self.wallet.lnworker is None:
-            return False
-        value = sum(x.value_sats() for x in coins)
-        min_amount = self.wallet.lnworker.swap_manager.get_min_amount()
-        max_amount = self.wallet.lnworker.swap_manager.max_amount_forward_swap()
-        if value < min_amount:
-            return False
-        if max_amount is None or value > max_amount:
-            return False
-        return True
-
-    def swap_coins(self, coins):
-        #self.clear_coincontrol()
-        self.add_to_coincontrol(coins)
-        self.main_window.run_swap_dialog(is_reverse=False, recv_amount_sat='!')
-        self.clear_coincontrol()
-
-    def can_open_channel(self, coins):
-        if self.wallet.lnworker is None:
-            return False
-        value = sum(x.value_sats() for x in coins)
-        return value >= MIN_FUNDING_SAT and value <= self.config.LIGHTNING_MAX_FUNDING_SAT
-
-    def open_channel_with_coins(self, coins):
-        # todo : use a single dialog in new flow
-        #self.clear_coincontrol()
-        self.add_to_coincontrol(coins)
-        d = NewChannelDialog(self.main_window)
-        d.max_button.setChecked(True)
-        d.max_button.setEnabled(False)
-        d.min_button.setEnabled(False)
-        d.clear_button.setEnabled(False)
-        d.amount_e.setFrozen(True)
-        d.spend_max()
-        d.run()
-        self.clear_coincontrol()
-
     def clipboard_contains_address(self):
         text = self.main_window.app.clipboard().text()
         return is_address(text)
@@ -305,10 +264,6 @@ class UTXOList(MyTreeView):
         menu_spend = menu.addMenu(_("Fully spend") + '…')
         m = menu_spend.addAction(_("send to address in clipboard"), lambda: self.pay_to_clipboard_address(coins))
         m.setEnabled(self.clipboard_contains_address())
-        #m = menu_spend.addAction(_("in new channel"), lambda: self.open_channel_with_coins(coins))
-        #m.setEnabled(self.can_open_channel(coins))
-        #m = menu_spend.addAction(_("in submarine swap"), lambda: self.swap_coins(coins))
-        #m.setEnabled(self.can_swap_coins(coins))
         # coin control
         if self.are_in_coincontrol(coins):
             menu.addAction(_("Remove from coin control"), lambda: self.remove_from_coincontrol(coins))

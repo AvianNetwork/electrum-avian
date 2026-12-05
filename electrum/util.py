@@ -347,7 +347,7 @@ class MyEncoder(json.JSONEncoder):
             return obj.isoformat(" ")[:-3]
         if isinstance(obj, set):
             return list(obj)
-        if isinstance(obj, bytes):  # for nametuples in lnchannel
+        if isinstance(obj, bytes):
             return obj.hex()
         if hasattr(obj, "to_json") and callable(obj.to_json):
             return obj.to_json()
@@ -2219,15 +2219,6 @@ class nullcontext:
 
     async def __aexit__(self, *excinfo):
         pass
-
-
-class classproperty(property):
-    """~read-only class-level @property
-    from https://stackoverflow.com/a/13624858 by denis-ryzhkov
-    """
-
-    def __get__(self, owner_self, owner_cls):
-        return self.fget(owner_cls)
 
 
 def get_running_loop() -> Optional[asyncio.AbstractEventLoop]:

@@ -62,7 +62,6 @@ from .util import (NotEnoughFunds, UserCancelled, profiler, OldTaskGroup, ignore
                    Fiat, bfh, TxMinedInfo, quantize_feerate, OrderedDictWithIndex)
 from .simple_config import SimpleConfig, FEE_RATIO_HIGH_WARNING, FEERATE_WARNING_HIGH_FEE
 from .bitcoin import COIN, TYPE_ADDRESS, opcodes
-from .bitcoin import DummyAddress, DummyAddressUsedInTxException
 from .bitcoin import (is_address, address_to_script, is_minikey, relayfee, dust_threshold, b58_address_to_hash160, is_b58_address)
 from .asset import (get_asset_info_from_script, parse_verifier_string, generate_transfer_script_from_base, MAX_ASSET_DIVISIONS, 
                     TransferAssetVoutInformation, AssetMemo)
@@ -81,12 +80,11 @@ from .plugin import run_hook
 from .address_synchronizer import (AddressSynchronizer, TX_HEIGHT_LOCAL, METADATA_VERIFIED, METADATA_UNCONFIRMED, METADATA_UNVERIFIED,
                                    TX_HEIGHT_UNCONF_PARENT, TX_HEIGHT_UNCONFIRMED, TX_HEIGHT_FUTURE, TX_TIMESTAMP_INF)
 from .invoices import BaseInvoice, Invoice, Request
-from .invoices import PR_PAID, PR_UNPAID, PR_UNKNOWN, PR_EXPIRED, PR_UNCONFIRMED, PR_INFLIGHT
+from .invoices import PR_PAID, PR_UNPAID, PR_UNKNOWN, PR_EXPIRED, PR_UNCONFIRMED
 from .contacts import Contacts
 from .interface import NetworkException
 from .mnemonic import Mnemonic
 from .logging import get_logger, Logger
-from .lnworker import LNWallet
 from .paymentrequest import PaymentRequest
 from .util import read_json_file, write_json_file, UserFacingException, FileImportFailed
 from .util import EventListener, event_listener
@@ -277,20 +275,9 @@ class ReceiveRequestHelp(NamedTuple):
     # help texts (warnings/errors):
     address_help: str
     URI_help: str
-    ln_help: str
     # whether the texts correspond to an error (or just a warning):
     address_is_error: bool
     URI_is_error: bool
-    ln_is_error: bool
-
-    ln_swap_suggestion: Optional[Any] = None
-    ln_rebalance_suggestion: Optional[Any] = None
-
-    def can_swap(self) -> bool:
-        return bool(self.ln_swap_suggestion)
-
-    def can_rebalance(self) -> bool:
-        return bool(self.ln_rebalance_suggestion)
 
 
 class TxWalletDelta(NamedTuple):
@@ -314,7 +301,6 @@ class TxWalletDetails(NamedTuple):
     tx_mined_status: TxMinedInfo
     mempool_depth_bytes: Optional[int]
     can_remove: bool  # whether user should be allowed to delete tx
-    is_lightning_funding_tx: bool
     is_related_to_wallet: bool
 
 
@@ -330,7 +316,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
     txin_type: str
     wallet_type: str
-    lnworker: Optional['LNWallet']
     network: Optional['Network']
 
     def __init__(self, db: WalletDB, *, config: SimpleConfig):
@@ -375,8 +360,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         self._freeze_lock = threading.RLock()  # for mutating/iterating frozen_{addresses,coins}
 
         self.load_keystore()
-        self._init_lnworker()
-        self._init_requests_rhash_index()
+        self._init_requests_addr_index()
         self._prepare_onchain_invoice_paid_detection()
         self.calc_unused_change_addresses()
         # save wallet type the first time
@@ -391,9 +375,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
         self.test_addresses_sanity()
         self.register_callbacks()
-
-    def _init_lnworker(self):
-        self.lnworker = None
 
     @ignore_exceptions  # don't kill outer taskgroup
     async def main_loop(self):
@@ -432,57 +413,15 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         new_storage.pubkey = self.storage.pubkey
 
         new_db = WalletDB(self.db.dump(), storage=new_storage, manual_upgrades=False)
-        if self.lnworker:
-            channel_backups = new_db.get_dict('imported_channel_backups')
-            for chan_id, chan in self.lnworker.channels.items():
-                channel_backups[chan_id.hex()] = self.lnworker.create_channel_backup(chan_id)
-            new_db.put('channels', None)
-            new_db.put('lightning_privkey2', None)
         new_db.set_modified(True)
         new_db.write()
         return new_path
-
-    def has_lightning(self) -> bool:
-        return bool(self.lnworker)
-
-    def can_have_lightning(self) -> bool:
-        # we want static_remotekey to be a wallet address
-        return self.txin_type == 'p2wpkh'
-
-    def can_have_deterministic_lightning(self) -> bool:
-        if not self.can_have_lightning():
-            return False
-        if not self.keystore:
-            return False
-        return self.keystore.can_have_deterministic_lightning_xprv()
-
-    def init_lightning(self, *, password) -> None:
-        assert self.can_have_lightning()
-        assert self.db.get('lightning_xprv') is None
-        assert self.db.get('lightning_privkey2') is None
-        if self.can_have_deterministic_lightning():
-            assert isinstance(self.keystore, keystore.BIP32_KeyStore)
-            ln_xprv = self.keystore.get_lightning_xprv(password)
-            self.db.put('lightning_xprv', ln_xprv)
-        else:
-            seed = os.urandom(32)
-            node = BIP32Node.from_rootseed(seed, xtype='standard')
-            ln_xprv = node.to_xprv()
-            self.db.put('lightning_privkey2', ln_xprv)
-        self.lnworker = LNWallet(self, ln_xprv)
-        self.save_db()
-        if self.network:
-            self._start_network_lightning()
 
     async def stop(self):
         """Stop all networking and save DB to disk."""
         self.unregister_callbacks()
         try:
             async with ignore_after(5):
-                if self.network:
-                    if self.lnworker:
-                        await self.lnworker.stop()
-                        self.lnworker = None
                 await self.adb.stop()
                 await self.taskgroup.cancel_remaining()
         finally:  # even if we get cancelled
@@ -562,8 +501,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         if not self.tx_is_related(tx):
             return
         self.clear_tx_parents_cache()
-        if self.lnworker:
-            self.lnworker.maybe_add_backup_from_tx(tx)
         self._update_invoices_and_reqs_touched_by_tx(tx_hash)
         util.trigger_callback('new_transaction', self, tx)
 
@@ -600,16 +537,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         if network:
             asyncio.run_coroutine_threadsafe(self.main_loop(), self.network.asyncio_loop)
             self.adb.start_network(network)
-            if self.lnworker:
-                self._start_network_lightning()
-            
-    def _start_network_lightning(self):
-        assert self.lnworker
-        assert self.lnworker.network is None, 'lnworker network already initialized'
-        self.lnworker.start_network(self.network)
-        # only start gossiping when we already have channels
-        if self.db.get('channels'):
-            self.network.start_gossip()
 
     @abstractmethod
     def load_keystore(self) -> None:
@@ -824,18 +751,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         """Returns a map: pubkey -> (keystore, derivation_suffix)"""
         return {}
 
-    def is_lightning_funding_tx(self, txid: Optional[str]) -> bool:
-        if not self.lnworker or txid is None:
-            return False
-        return any([chan.funding_outpoint.txid == txid
-                    for chan in self.lnworker.channels.values()])
-
-    def get_swap_by_claim_tx(self, tx: Transaction) -> bool:
-        return self.lnworker.swap_manager.get_swap_by_claim_tx(tx) if self.lnworker else None
-
-    def get_swap_by_funding_tx(self, tx: Transaction) -> bool:
-        return bool(self.lnworker.swap_manager.get_swap_by_funding_tx(tx)) if self.lnworker else None
-
     def get_wallet_delta(self, tx: Transaction) -> TxWalletDelta:
         """Return the effect a transaction has on the wallet.
         This method must use self.is_mine, not self.adb.is_mine()
@@ -887,7 +802,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         can_bump = False
         can_cpfp = False
         tx_hash = tx.txid()  # note: txid can be None! e.g. when called from GUI tx dialog
-        is_lightning_funding_tx = self.is_lightning_funding_tx(tx_hash)
         tx_we_already_have_in_db = self.adb.db.get_transaction(tx_hash)
         can_save_as_local = (is_relevant and tx.txid() is not None
                              and (tx_we_already_have_in_db is None or not tx_we_already_have_in_db.is_complete()))
@@ -948,9 +862,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         else:
             amount = None
 
-        if is_lightning_funding_tx:
-            can_bump = False  # would change txid
-
         return TxWalletDetails(
             txid=tx_hash,
             status=status,
@@ -965,7 +876,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             tx_mined_status=tx_mined_status,
             mempool_depth_bytes=exp_n,
             can_remove=can_remove,
-            is_lightning_funding_tx=is_lightning_funding_tx,
             is_related_to_wallet=is_relevant,
         )
 
@@ -986,7 +896,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 # We only care about getting the height here
                 # We don't care about assets because this is
                 # A information leak test
-                self._last_full_history = {k[0]: v for k, v in self.get_full_history(None, include_lightning=False).items()}
+                self._last_full_history = {k[0]: v for k, v in self.get_full_history(None).items()}
                 # populate cache in chronological order (confirmed tx only)
                 # todo: get_full_history should return unconfirmed tx topologically sorted
                 for _txid, tx_item in self._last_full_history.items():
@@ -1112,17 +1022,14 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
     def get_balances_for_piechart(self):
         # return only positive values
-        # todo: add lightning frozen
         c, u, x = self.get_balance()
         fc, fu, fx = self.get_frozen_balance()
-        lightning = self.lnworker.get_balance() if self.has_lightning() else 0
-        f_lightning = self.lnworker.get_balance(frozen=True) if self.has_lightning() else 0
         # subtract frozen funds
         cc = c - fc
         uu = u - fu
         xx = x - fx
         frozen = fc + fu + fx
-        return cc, uu, xx, frozen, lightning - f_lightning, f_lightning
+        return cc, uu, xx, frozen
 
     def balance_at_timestamp(self, domain, target_timestamp):
         # we assume that get_history returns items ordered by block height
@@ -1198,18 +1105,16 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             outputs=outputs,
             bip70=None,
             height=height,
-            lightning_invoice=None,
         )
         return invoice
 
     def save_invoice(self, invoice: Invoice, *, write_to_disk: bool = True) -> None:
         key = invoice.get_id()
-        if not invoice.is_lightning():
-            if self.is_onchain_invoice_paid(invoice)[0]:
-                _logger.info("saving invoice... but it is already paid!")
-            with self.transaction_lock:
-                for txout in invoice.get_outputs():
-                    self._invoices_from_scriptpubkey_map[txout.scriptpubkey].add(key)
+        if self.is_onchain_invoice_paid(invoice)[0]:
+            _logger.info("saving invoice... but it is already paid!")
+        with self.transaction_lock:
+            for txout in invoice.get_outputs():
+                self._invoices_from_scriptpubkey_map[txout.scriptpubkey].add(key)
         self._invoices[key] = invoice
         if write_to_disk:
             self.save_db()
@@ -1246,7 +1151,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         self.save_db()
 
     def export_requests(self, path):
-        # note: this does not export preimages for LN bolt11 invoices
         write_json_file(path, list(self._receive_requests.values()))
 
     def import_invoices(self, path):
@@ -1270,7 +1174,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             assert isinstance(inv, Invoice), f"unexpected type {type(inv)}"
         return invoices
 
-    def _init_requests_rhash_index(self):
+    def _init_requests_addr_index(self):
         # self._requests_addr_to_key may contain addresses that can be reused
         # this is checked in get_request_by_address
         self._requests_addr_to_key = defaultdict(set)  # type: Dict[str, Set[str]]
@@ -1288,10 +1192,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             invoice = self._invoices.get(invoice_key)
             if not invoice:
                 continue
-            if invoice.is_lightning() and not invoice.get_address():
-                continue
-            if invoice.is_lightning() and self.lnworker and self.lnworker.get_invoice_status(invoice) == PR_PAID:
-                continue
             is_paid, conf_needed, relevant_txs = self._is_onchain_invoice_paid(invoice)
             if is_paid:
                 for txid in relevant_txs:
@@ -1307,7 +1207,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         and list of relevant TXIDs.
         """
         outputs = invoice.get_outputs()
-        if not outputs:  # e.g. lightning-only
+        if not outputs:
             return False, None, []
         invoice_amounts = defaultdict(int)  # type: Dict[bytes, int]  # scriptpubkey -> value_sats
         for txo in outputs:  # type: PartialTxOutput
@@ -1346,7 +1246,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         return is_paid, conf_needed
 
     @profiler
-    def get_full_history(self, fx=None, *, onchain_domain=None, include_lightning=True, include_fiat=False):
+    def get_full_history(self, fx=None, *, onchain_domain=None, include_fiat=False):
         transactions_tmp = OrderedDictWithIndex()
         # add on-chain txns
         onchain_history = self.get_onchain_history(domain=onchain_domain)
@@ -1354,39 +1254,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             txid = tx_item['txid']
             asset = tx_item.get('asset')
             transactions_tmp[(txid, asset)] = tx_item
-        # add lnworker onchain transactions
-        lnworker_history = self.lnworker.get_onchain_history() if self.lnworker and include_lightning else {}
-        for txid, item in lnworker_history.items():
-            raise NotImplementedError()
-            if txid in transactions_tmp:
-                tx_item = transactions_tmp[txid]
-                tx_item['group_id'] = item.get('group_id')  # for swaps
-                tx_item['label'] = item['label']
-                tx_item['type'] = item['type']
-                ln_value = Decimal(item['amount_msat']) / 1000   # for channel open/close tx
-                tx_item['ln_value'] = Satoshis(ln_value)
-                if channel_id := item.get('channel_id'):
-                    tx_item['channel_id'] = channel_id
-            else:
-                if item['type'] == 'swap':
-                    # swap items do not have all the fields. We can skip skip them
-                    # because they will eventually be in onchain_history
-                    # TODO: use attr.s objects instead of dicts
-                    continue
-                transactions_tmp[txid] = item
-                ln_value = Decimal(item['amount_msat']) / 1000   # for channel open/close tx
-                item['ln_value'] = Satoshis(ln_value)
-        # add lightning_transactions
-        lightning_history = self.lnworker.get_lightning_history() if self.lnworker and include_lightning else {}
-        for tx_item in lightning_history.values():
-            raise NotImplementedError()
-            txid = tx_item.get('txid')
-            ln_value = Decimal(tx_item['amount_msat']) / 1000
-            tx_item['lightning'] = True
-            tx_item['ln_value'] = Satoshis(ln_value)
-            key = tx_item.get('txid') or tx_item['payment_hash']
-            transactions_tmp[key] = tx_item
-        # sort on-chain and LN stuff into new dict, by timestamp
+        # sort into new dict, by timestamp
         # (we rely on this being a *stable* sort)
 
         class OptionalStringKey(str):
@@ -1422,7 +1290,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                         'label': tx_item.get('group_label'),
                         'fiat_value': Fiat(Decimal(0), fx.ccy) if fx else None,
                         'bc_value': Satoshis(0),
-                        'ln_value': Satoshis(0),
                         'value': Satoshis(0),
                         'children': [],
                         'timestamp': 0,
@@ -1431,13 +1298,10 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                     transactions[key] = parent
                 if 'bc_value' in tx_item:
                     parent['bc_value'] += tx_item['bc_value']
-                if 'ln_value' in tx_item:
-                    parent['ln_value'] += tx_item['ln_value']
-                parent['value'] = parent['bc_value'] + parent['ln_value']
+                parent['value'] = parent['bc_value']
                 if 'fiat_value' in tx_item:
                     parent['fiat_value'] += tx_item['fiat_value']
                 if tx_item.get('txid') == group_id:
-                    parent['lightning'] = False
                     parent['txid'] = tx_item['txid']
                     parent['timestamp'] = tx_item['timestamp']
                     parent['height'] = tx_item['height']
@@ -1456,15 +1320,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
         now = time.time()
         for item in transactions.values():
-            # add on-chain and lightning values
-            # note: 'value' has msat precision (as LN has msat precision)
-            item['value'] = item.get('bc_value', Satoshis(0)) + item.get('ln_value', Satoshis(0))
+            item['value'] = item.get('bc_value', Satoshis(0))
             for child in item.get('children', []):
-                child['value'] = child.get('bc_value', Satoshis(0)) + child.get('ln_value', Satoshis(0))
+                child['value'] = child.get('bc_value', Satoshis(0))
             if include_fiat and item.get('asset') is None:
                 value = item['value'].value
                 txid = item.get('txid')
-                if not item.get('lightning') and txid:
+                if txid:
                     fiat_fields = self.get_tx_item_fiat(tx_hash=txid, amount_sat=value, fx=fx, tx_fee=item['fee_sat'])
                     item.update(fiat_fields)
                 else:
@@ -1484,7 +1346,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             from_height=None,
             to_height=None):
         # History with capital gains, using utxo pricing
-        # FIXME: Lightning capital gains would requires FIFO
         if (from_timestamp is not None or to_timestamp is not None) \
                 and (from_height is not None or to_height is not None):
             raise Exception('timestamp and block height based filtering cannot be used together')
@@ -1659,8 +1520,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         return self._labels.get(tx_hash) or self._get_default_label_for_txid(tx_hash)
 
     def _get_default_label_for_txid(self, tx_hash: str) -> str:
-        if self.lnworker and (label:= self.lnworker.get_label_for_txid(tx_hash)):
-            return label
         # note: we don't deserialize tx as the history calls us for every tx, and that would be slow
         if not self.db.get_txi_addresses(tx_hash):
             # no inputs are ismine -> likely incoming payment -> concat labels of output addresses
@@ -1677,13 +1536,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 if invoice.message:
                     labels.append(invoice.message)
             return ', '.join(labels)
-
-    def _get_default_label_for_rhash(self, rhash: str) -> str:
-        req = self.get_request(rhash)
-        return req.get_message() if req else ''
-
-    def get_label_for_rhash(self, rhash: str) -> str:
-        return self._labels.get(rhash) or self._get_default_label_for_rhash(rhash)
 
     def get_all_labels(self) -> Dict[str, str]:
         with self.lock:
@@ -1761,9 +1613,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 continue
             # all inputs should be is_mine
             if not all([self.is_mine(self.adb.get_txin_address(txin)) for txin in tx.inputs()]):
-                continue
-            # do not mutate LN funding txs, as that would change their txid
-            if self.is_lightning_funding_tx(txid):
                 continue
             # tx must have opted-in for RBF (even if local, for consistency)
             if tx.is_final():
@@ -2058,14 +1907,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                     if new_output_value[asset] > old_output_value[asset]:
                         raise NoQualifiedAddress()
                     
-            if self.lnworker and self.config.WALLET_SEND_CHANGE_TO_LIGHTNING:
-                change = tx.get_change_outputs()
-                # do not use multiple change addresses
-                if len(change) == 1:
-                    amount = change[0].value
-                    ln_amount = self.lnworker.swap_manager.get_recv_amount(amount, is_reverse=False)
-                    if ln_amount and ln_amount <= self.lnworker.num_sats_can_receive():
-                        tx.replace_output_address(change[0].address, DummyAddress.SWAP)
         else:
             # Only for base coin
             base_coins = [coin for coin in itertools.chain(coins, fixed_inputs) if coin.asset is None]
@@ -2464,9 +2305,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         # 2fa fee outputs if present, should not be removed or have their value decreased
         if self.is_billing_address(txout.address):
             return False
-        # submarine swap funding outputs must not be decreased
-        if self.lnworker and self.lnworker.swap_manager.is_lockup_address_for_a_swap(txout.address):
-            return False
         return True
 
     def cpfp(self, tx: Transaction, fee: int) -> Optional[PartialTransaction]:
@@ -2611,8 +2449,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         if not is_mine:
             is_mine = self._learn_derivation_path_for_address_from_txinout(txin, address)
         if not is_mine:
-            if self.lnworker:
-                self.lnworker.swap_manager.add_txin_info(txin)
             return
         txin.script_descriptor = self.get_script_descriptor_for_address(address)
         self._add_txinout_derivation_info(txin, address, only_der_suffix=only_der_suffix)
@@ -2689,13 +2525,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             return
         if not isinstance(tx, PartialTransaction):
             return
-        if any(DummyAddress.is_dummy_address(txout.address) for txout in tx.outputs()):
-            raise DummyAddressUsedInTxException("tried to sign tx with dummy address!")
-        # note: swap signing does not require the password
-        swap = self.get_swap_by_claim_tx(tx)
-        if swap:
-            self.lnworker.swap_manager.sign_tx(tx, swap)
-            return tx
         # add info to a temporary tx copy; including xpubs
         # and full derivation paths as hw keystores might want them
         tmp_tx = copy.deepcopy(tx)
@@ -2767,25 +2596,15 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         raise Exception("this wallet cannot delete addresses")
 
     def get_request_URI(self, req: Request) -> Optional[str]:
-        lightning_invoice = None
-        if self.config.WALLET_BIP21_LIGHTNING:
-            lightning_invoice = self.get_bolt11_invoice(req)
-        return req.get_bip21_URI(lightning_invoice=lightning_invoice)
+        return req.get_bip21_URI()
 
     def check_expired_status(self, r: BaseInvoice, status):
-        #if r.is_lightning() and r.exp == 0:
-        #    status = PR_EXPIRED  # for BOLT-11 invoices, exp==0 means 0 seconds
         if status == PR_UNPAID and r.has_expired():
             status = PR_EXPIRED
         return status
 
     def get_invoice_status(self, invoice: BaseInvoice):
         """Returns status of (incoming) request or (outgoing) invoice."""
-        # lightning invoices can be paid onchain
-        if invoice.is_lightning() and self.lnworker:
-            status = self.lnworker.get_invoice_status(invoice)
-            if status != PR_UNPAID:
-                return self.check_expired_status(invoice, status)
         paid, conf = self.is_onchain_invoice_paid(invoice)
         if not paid:
             if isinstance(invoice, Invoice):
@@ -2804,7 +2623,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         (One that has been paid on-chain or is pending)
 
         Called in get_label_for_address and update_invoices_and_reqs_touched_by_tx
-        Returns None if the address can be reused (i.e. was paid by lightning or has expired)
+        Returns None if the address can be reused (i.e. has expired)
         """
         keys = self._requests_addr_to_key.get(addr) or []
         reqs = [self._receive_requests.get(key) for key in keys]
@@ -2813,10 +2632,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             return
         # filter out expired
         reqs = [req for req in reqs if self.get_invoice_status(req) != PR_EXPIRED]
-        # filter out paid-with-lightning
-        if self.lnworker:
-            reqs = [req for req in reqs
-                    if not req.is_lightning() or self.lnworker.get_invoice_status(req) == PR_UNPAID]
         if not reqs:
             return None
         # note: There typically should not be more than one relevant request for an address.
@@ -2840,21 +2655,14 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         status = self.get_invoice_status(x)
         d = x.as_dict(status)
         d['request_id'] = d.pop('id')
-        if x.is_lightning():
-            d['rhash'] = x.rhash
-            d['lightning_invoice'] = self.get_bolt11_invoice(x)
-            if self.lnworker and status == PR_UNPAID:
-                d['can_receive'] = self.lnworker.can_receive_invoice(x)
         if address := x.get_address():
             d['address'] = address
             d['URI'] = self.get_request_URI(x)
             # if request was paid onchain, add relevant fields
-            # note: addr is reused when getting paid on LN! so we check for that.
             _, conf, tx_hashes = self._is_onchain_invoice_paid(x)
-            if not x.is_lightning() or not self.lnworker or self.lnworker.get_invoice_status(x) != PR_PAID:
-                if conf is not None:
-                    d['confirmations'] = conf
-                d['tx_hashes'] = tx_hashes
+            if conf is not None:
+                d['confirmations'] = conf
+            d['tx_hashes'] = tx_hashes
         run_hook('wallet_export_request', d, key)
         return d
 
@@ -2863,16 +2671,11 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         status = self.get_invoice_status(x)
         d = x.as_dict(status)
         d['invoice_id'] = d.pop('id')
-        if x.is_lightning():
-            d['lightning_invoice'] = x.lightning_invoice
-            if self.lnworker and status == PR_UNPAID:
-                d['can_pay'] = self.lnworker.can_pay_invoice(x)
-        else:
-            amount_sat = x.get_amount_sat()
-            assert isinstance(amount_sat, (int, str, type(None)))
-            d['outputs'] = [y.to_legacy_tuple() for y in x.get_outputs()]
-            if x.bip70:
-                d['bip70'] = x.bip70
+        amount_sat = x.get_amount_sat()
+        assert isinstance(amount_sat, (int, str, type(None)))
+        d['outputs'] = [y.to_legacy_tuple() for y in x.get_outputs()]
+        if x.bip70:
+            d['bip70'] = x.bip70
         return d
 
     def get_invoices_and_requests_touched_by_tx(self, tx):
@@ -2913,21 +2716,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             status = self.get_invoice_status(invoice)
             util.trigger_callback('invoice_status', self, key, status)
 
-    def get_bolt11_invoice(self, req: Request) -> str:
-        if not self.lnworker:
-            return ''
-        if (payment_hash := req.payment_hash) is None:  # e.g. req might have been generated before enabling LN
-            return ''
-        amount_msat = req.get_amount_msat() or None
-        assert (amount_msat is None or amount_msat > 0), amount_msat
-        lnaddr, invoice = self.lnworker.get_bolt11_invoice(
-            payment_hash=payment_hash,
-            amount_msat=amount_msat,
-            message=req.message,
-            expiry=req.exp,
-            fallback_address=req.get_address() if self.config.WALLET_BOLT11_FALLBACK else None)
-        return invoice
-
     def create_request(self, amount_sat: int, asset: Optional[str], message: str, exp_delay: int, address: Optional[str]):
         # for receiving
         amount_sat = amount_sat or 0
@@ -2936,9 +2724,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         address = address or None  # converts "" to None
         exp_delay = exp_delay or 0
         timestamp = int(Request._get_cur_time())
-        payment_hash = None  # type: Optional[bytes]
-        if self.has_lightning():
-            payment_hash = self.lnworker.create_payment_info(amount_msat=amount_sat * 1000, write_to_disk=False)
         outputs = [ PartialTxOutput.from_address_and_value(address, amount_sat, asset=asset)] if address else []
         height = self.adb.get_local_height()
         req = Request(
@@ -2950,7 +2735,6 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             exp=exp_delay,
             height=height,
             bip70=None,
-            payment_hash=payment_hash,
         )
         key = self.add_payment_request(req)
         return key
@@ -2965,25 +2749,19 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         return request_id
 
     def delete_request(self, request_id, *, write_to_disk: bool = True):
-        """ lightning or on-chain """
         req = self.get_request(request_id)
         if req is None:
             return
         self._receive_requests.pop(request_id, None)
         if addr:=req.get_address():
             self._requests_addr_to_key[addr].discard(request_id)
-        if req.is_lightning() and self.lnworker:
-            self.lnworker.delete_payment_info(req.rhash)
         if write_to_disk:
             self.save_db()
 
     def delete_invoice(self, invoice_id, *, write_to_disk: bool = True):
-        """ lightning or on-chain """
         inv = self._invoices.pop(invoice_id, None)
         if inv is None:
             return
-        if inv.is_lightning() and self.lnworker:
-            self.lnworker.delete_payment_info(inv.rhash)
         if write_to_disk:
             self.save_db()
 
@@ -3013,7 +2791,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     @abstractmethod
     def get_fingerprint(self) -> str:
         """Returns a string that can be used to identify this wallet.
-        Used e.g. by Labels plugin, and LN channel backups.
+        Used e.g. by the Labels plugin.
         Returns empty string "" for wallets that don't have an ID.
         """
         pass
@@ -3282,19 +3060,13 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         amount_sat = req.get_amount_sat() or 0
         address_help = ''
         URI_help = ''
-        ln_help = ''
         address_is_error = False
         URI_is_error = False
-        ln_is_error = False
-        ln_swap_suggestion = None
-        ln_rebalance_suggestion = None
         URI = self.get_request_URI(req) or ''
-        lightning_online = self.lnworker and self.lnworker.num_peers() > 0
-        can_receive_lightning = self.lnworker and amount_sat <= self.lnworker.num_sats_can_receive()
         status = self.get_invoice_status(req)
 
         if status == PR_EXPIRED:
-            address_help = URI_help = ln_help = _('This request has expired')
+            address_help = URI_help = _('This request has expired')
 
         is_amt_too_small_for_onchain = amount_sat and amount_sat < self.dust_threshold()
         if not addr:
@@ -3307,36 +3079,16 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             URI_help = _('This request cannot be paid on-chain')
             if is_amt_too_small_for_onchain:
                 URI_help = _('Amount too small to be received onchain')
-        if not req.is_lightning():
-            ln_is_error = True
-            ln_help = _('This request does not have a Lightning invoice.')
 
         if status == PR_UNPAID:
             if self.adb.is_used(addr):
                 address_help = URI_help = (_("This address has already been used. "
                                              "For better privacy, do not reuse it for new payments."))
-            if req.is_lightning():
-                if not lightning_online:
-                    ln_is_error = True
-                    ln_help = _('You must be online to receive Lightning payments.')
-                elif not can_receive_lightning:
-                    ln_is_error = True
-                    ln_rebalance_suggestion = self.lnworker.suggest_rebalance_to_receive(amount_sat)
-                    ln_swap_suggestion = self.lnworker.suggest_swap_to_receive(amount_sat)
-                    ln_help = _('You do not have the capacity to receive this amount with Lightning.')
-                    if bool(ln_rebalance_suggestion):
-                        ln_help += '\n\n' + _('You may have that capacity if you rebalance your channels.')
-                    elif bool(ln_swap_suggestion):
-                        ln_help += '\n\n' + _('You may have that capacity if you swap some of your funds.')
         return ReceiveRequestHelp(
             address_help=address_help,
             URI_help=URI_help,
-            ln_help=ln_help,
             address_is_error=address_is_error,
             URI_is_error=URI_is_error,
-            ln_is_error=ln_is_error,
-            ln_rebalance_suggestion=ln_rebalance_suggestion,
-            ln_swap_suggestion=ln_swap_suggestion,
         )
 
 
@@ -3607,13 +3359,6 @@ class Deterministic_Wallet(Abstract_Wallet):
         # generate addresses now. note that without libsecp this might block
         # for a few seconds!
         self.synchronize()
-
-    def _init_lnworker(self):
-        # lightning_privkey2 is not deterministic (legacy wallets, bip39)
-        ln_xprv = self.db.get('lightning_xprv') or self.db.get('lightning_privkey2')
-        # lnworker can only be initialized once receiving addresses are available
-        # therefore we instantiate lnworker in DeterministicWallet
-        self.lnworker = LNWallet(self, ln_xprv) if ln_xprv else None
 
     def has_seed(self):
         return self.keystore.has_seed()
@@ -3980,8 +3725,6 @@ def create_new_wallet(*, path, config: SimpleConfig, passphrase=None, password=N
     k = keystore.from_seed(seed, passphrase)
     db.put('keystore', k.dump())
     db.put('wallet_type', 'standard')
-    if k.can_have_deterministic_lightning_xprv():
-        db.put('lightning_xprv', k.get_lightning_xprv(None))
     if gap_limit is not None:
         db.put('gap_limit', gap_limit)
     wallet = Wallet(db, config=config)
@@ -4036,8 +3779,6 @@ def restore_wallet_from_text(
             k = keystore.from_master_key(text)
         elif keystore.is_seed(text):
             k = keystore.from_seed(text, passphrase)
-            if k.can_have_deterministic_lightning_xprv():
-                db.put('lightning_xprv', k.get_lightning_xprv(None))
         else:
             raise Exception("Seed or key not recognized")
         db.put('keystore', k.dump())

@@ -112,26 +112,18 @@ class HistoryNode(CustomNode):
         col = index.column()
         window = self.model.window
         tx_item = self.get_data()
-        is_lightning = tx_item.get('lightning', False)
         timestamp = tx_item['timestamp']
         short_id = None
-        if is_lightning:
-            status = 0
-            if timestamp is None:
-                status_str = 'unconfirmed'
-            else:
-                status_str = format_time(int(timestamp))
-        else:
-            tx_hash = tx_item['txid']
-            txpos_in_block = tx_item.get('txpos_in_block')
-            if txpos_in_block is not None and txpos_in_block >= 0:
-                short_id = f"{tx_item['height']}x{txpos_in_block}"
-            conf = tx_item['confirmations']
-            try:
-                status, status_str = self.model.tx_status_cache[tx_hash]
-            except KeyError:
-                tx_mined_info = self.model._tx_mined_info_from_tx_item(tx_item)
-                status, status_str = window.wallet.get_tx_status(tx_hash, tx_mined_info)
+        tx_hash = tx_item['txid']
+        txpos_in_block = tx_item.get('txpos_in_block')
+        if txpos_in_block is not None and txpos_in_block >= 0:
+            short_id = f"{tx_item['height']}x{txpos_in_block}"
+        conf = tx_item['confirmations']
+        try:
+            status, status_str = self.model.tx_status_cache[tx_hash]
+        except KeyError:
+            tx_mined_info = self.model._tx_mined_info_from_tx_item(tx_item)
+            status, status_str = window.wallet.get_tx_status(tx_hash, tx_mined_info)
 
         if role == ROLE_SORT_ORDER:
             d = {
@@ -143,8 +135,7 @@ class HistoryNode(CustomNode):
                 HistoryColumns.ASSET:
                     tx_item.get('asset', ''),
                 HistoryColumns.AMOUNT:
-                    (tx_item['bc_value'].value if 'bc_value' in tx_item else 0)\
-                    + (tx_item['ln_value'].value if 'ln_value' in tx_item else 0),
+                    (tx_item['bc_value'].value if 'bc_value' in tx_item else 0),
                 HistoryColumns.BALANCE:
                     (tx_item['balance'].value if 'balance' in tx_item else 0),
                 HistoryColumns.FIAT_VALUE:
@@ -153,7 +144,7 @@ class HistoryNode(CustomNode):
                     tx_item['acquisition_price'].value if 'acquisition_price' in tx_item else None,
                 HistoryColumns.FIAT_CAP_GAINS:
                     tx_item['capital_gain'].value if 'capital_gain' in tx_item else None,
-                HistoryColumns.TXID: tx_hash if not is_lightning else None,
+                HistoryColumns.TXID: tx_hash,
                 HistoryColumns.SHORT_ID: short_id,
             }
             return QVariant(d[col])
@@ -168,19 +159,15 @@ class HistoryNode(CustomNode):
             if col == HistoryColumns.STATUS and role == Qt.DecorationRole:
                 if tx_item.get('hide_status', False):
                     return QVariant()
-                icon = "lightning" if is_lightning else TX_ICONS[status]
-                return QVariant(read_QIcon(icon))
+                return QVariant(read_QIcon(TX_ICONS[status]))
             elif col == HistoryColumns.STATUS and role == Qt.ToolTipRole:
-                if is_lightning:
-                    msg = 'lightning transaction'
-                else:  # on-chain
-                    if tx_item['height'] == TX_HEIGHT_LOCAL:
-                        # note: should we also explain double-spends?
-                        msg = _("This transaction is only available on your local machine.\n"
-                                "The currently connected server does not know about it.\n"
-                                "You can either broadcast it now, or simply remove it.")
-                    else:
-                        msg = str(conf) + _(" confirmation" + ("s" if conf != 1 else ""))
+                if tx_item['height'] == TX_HEIGHT_LOCAL:
+                    # note: should we also explain double-spends?
+                    msg = _("This transaction is only available on your local machine.\n"
+                            "The currently connected server does not know about it.\n"
+                            "You can either broadcast it now, or simply remove it.")
+                else:
+                    msg = str(conf) + _(" confirmation" + ("s" if conf != 1 else ""))
                 return QVariant(msg)
             elif col == HistoryColumns.ASSET and role == Qt.ToolTipRole:
                 asset = tx_item.get('asset', '')
@@ -190,9 +177,6 @@ class HistoryNode(CustomNode):
             elif col > HistoryColumns.DESCRIPTION and role == Qt.FontRole:
                 monospace_font = QFont(MONOSPACE_FONT)
                 return QVariant(monospace_font)
-            #elif col == HistoryColumns.DESCRIPTION and role == Qt.DecorationRole and not is_lightning\
-            #        and self.parent.wallet.invoices.paid.get(tx_hash):
-            #    return QVariant(read_QIcon("seal"))
             elif col in (HistoryColumns.DESCRIPTION, HistoryColumns.AMOUNT) \
                     and role == Qt.ForegroundRole and tx_item['value'].value < 0:
                 red_brush = QBrush(QColor("#BC1E1E"))
@@ -218,9 +202,7 @@ class HistoryNode(CustomNode):
                 return QVariant()
             return QVariant(tx_item['label'])
         elif col == HistoryColumns.AMOUNT:
-            bc_value = tx_item['bc_value'].value if 'bc_value' in tx_item else 0
-            ln_value = tx_item['ln_value'].value if 'ln_value' in tx_item else 0
-            value = bc_value + ln_value
+            value = tx_item['bc_value'].value if 'bc_value' in tx_item else 0
             v_str = window.format_amount(value, is_diff=True, whitespaces=whitespaces, add_thousands_sep=add_thousands_sep)
             return QVariant(v_str)
         elif col == HistoryColumns.ASSET:
@@ -247,7 +229,7 @@ class HistoryNode(CustomNode):
             cg = tx_item['capital_gain'].value
             return QVariant(window.fx.format_fiat(cg, add_thousands_sep=add_thousands_sep))
         elif col == HistoryColumns.TXID:
-            return QVariant(tx_hash) if not is_lightning else QVariant('')
+            return QVariant(tx_hash)
         elif col == HistoryColumns.SHORT_ID:
             return QVariant(short_id or "")
         return QVariant()
@@ -280,10 +262,6 @@ class HistoryModel(CustomModel, Logger):
         """Overridden in address_dialog.py"""
         return self.window.wallet.get_addresses()
 
-    def should_include_lightning_payments(self) -> bool:
-        """Overridden in address_dialog.py"""
-        return True
-
     def should_show_fiat(self):
         if not self.window.config.FX_HISTORY_RATES:
             return False
@@ -313,7 +291,6 @@ class HistoryModel(CustomModel, Logger):
         transactions = wallet.get_full_history(
             self.window.fx,
             onchain_domain=self.get_domain(),
-            include_lightning=self.should_include_lightning_payments(),
             include_fiat=self.should_show_fiat(),
         )
         
@@ -369,9 +346,8 @@ class HistoryModel(CustomModel, Logger):
         # update tx_status_cache
         self.tx_status_cache.clear()
         for (txid, asset), tx_item in self.transactions.items():
-            if not tx_item.get('lightning', False):
-                tx_mined_info = self._tx_mined_info_from_tx_item(tx_item)
-                self.tx_status_cache[(txid, asset)] = self.window.wallet.get_tx_status(txid, tx_mined_info)
+            tx_mined_info = self._tx_mined_info_from_tx_item(tx_item)
+            self.tx_status_cache[(txid, asset)] = self.window.wallet.get_tx_status(txid, tx_mined_info)
         # update counter
         num_tx = len(set(v['txid'] for v in self.transactions.values()))
         if self.view:
@@ -419,8 +395,6 @@ class HistoryModel(CustomModel, Logger):
 
     def on_fee_histogram(self):
         for (tx_hash, asset), tx_item in list(self.transactions.items()):
-            if tx_item.get('lightning'):
-                continue
             tx_mined_info = self._tx_mined_info_from_tx_item(tx_item)
             if tx_mined_info.conf > 0:
                 # note: we could actually break here if we wanted to rely on the order of txns in self.transactions
@@ -735,10 +709,6 @@ class HistoryList(MyTreeView, AcceptFileDragDrop):
 
     def on_double_click(self, idx):
         tx_item = idx.internalPointer().get_data()
-        if tx_item.get('lightning'):
-            if tx_item['type'] == 'payment':
-                self.main_window.show_lightning_transaction(tx_item)
-            return
         tx_hash = tx_item['txid']
         tx = self.wallet.adb.get_transaction(tx_hash)
         if not tx:
@@ -768,18 +738,6 @@ class HistoryList(MyTreeView, AcceptFileDragDrop):
             # can happen e.g. before list is populated for the first time
             return
         tx_item = idx.internalPointer().get_data()
-        if tx_item.get('lightning') and tx_item['type'] == 'payment':
-            menu = QMenu()
-            menu.addAction(_("Details"), lambda: self.main_window.show_lightning_transaction(tx_item))
-            cc = self.add_copy_menu(menu, idx)
-            cc.addAction(_("Payment Hash"), lambda: self.place_text_on_clipboard(tx_item['payment_hash'], title="Payment Hash"))
-            cc.addAction(_("Preimage"), lambda: self.place_text_on_clipboard(tx_item['preimage'], title="Preimage"))
-            key = tx_item['payment_hash']
-            log = self.wallet.lnworker.logs.get(key)
-            if log:
-                menu.addAction(_("View log"), lambda: self.main_window.send_tab.invoice_list.show_log(key, log))
-            menu.exec_(self.viewport().mapToGlobal(position))
-            return
         tx_hash = tx_item['txid']
         tx = self.wallet.adb.get_transaction(tx_hash)
         if not tx:
@@ -800,9 +758,6 @@ class HistoryList(MyTreeView, AcceptFileDragDrop):
             # TODO use siblingAtColumn when min Qt version is >=5.11
             persistent = QPersistentModelIndex(org_idx.sibling(org_idx.row(), c))
             menu_edit.addAction(_("{}").format(label), lambda p=persistent: self.edit(QModelIndex(p)))
-        channel_id = tx_item.get('channel_id')
-        if channel_id and self.wallet.lnworker and (chan := self.wallet.lnworker.get_channel_by_id(bytes.fromhex(channel_id))):
-            menu.addAction(_("View Channel"), lambda: self.main_window.show_channel_details(chan))
         # AVN cannot replace mempool conflicts
         #if is_unconfirmed and tx:
         #    if tx_details.can_bump:

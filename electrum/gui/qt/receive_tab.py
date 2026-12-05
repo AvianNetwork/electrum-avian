@@ -33,11 +33,9 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
 
     # strings updated by update_current_request
     addr = ''
-    lnaddr = ''
     URI = ''
     address_help = ''
     URI_help = ''
-    ln_help = ''
 
     def __init__(self, window: 'ElectrumWindow'):
         QWidget.__init__(self, window)
@@ -115,26 +113,8 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         self.receive_qr = QRCodeWidget(manual_size=True)
 
         self.receive_help_text = WWLabel('')
-        self.receive_rebalance_button = QPushButton('Rebalance')
-        self.receive_rebalance_button.suggestion = None
-        def on_receive_rebalance():
-            if self.receive_rebalance_button.suggestion:
-                chan1, chan2, delta = self.receive_rebalance_button.suggestion
-                self.window.rebalance_dialog(chan1, chan2, amount_sat=delta)
-        self.receive_rebalance_button.clicked.connect(on_receive_rebalance)
-        self.receive_swap_button = QPushButton('Swap')
-        self.receive_swap_button.suggestion = None
-        def on_receive_swap():
-            if self.receive_swap_button.suggestion:
-                chan, swap_recv_amount_sat = self.receive_swap_button.suggestion
-                self.window.run_swap_dialog(is_reverse=True, recv_amount_sat=swap_recv_amount_sat, channels=[chan])
-        self.receive_swap_button.clicked.connect(on_receive_swap)
-        buttons = QHBoxLayout()
-        buttons.addWidget(self.receive_rebalance_button)
-        buttons.addWidget(self.receive_swap_button)
         vbox = QVBoxLayout()
         vbox.addWidget(self.receive_help_text)
-        vbox.addLayout(buttons)
         self.receive_help_widget = FramedWidget()
         self.receive_help_widget.setVisible(False)
         self.receive_help_widget.setLayout(vbox)
@@ -170,13 +150,6 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         self.update_view_button()
         self.toolbar.insertWidget(2, self.toggle_view_button)
         # menu
-        #menu.addConfig(
-        #    _('Add on-chain fallback to lightning requests'), self.config.cv.WALLET_BOLT11_FALLBACK,
-        #    callback=self.on_toggle_bolt11_fallback)
-        #menu.addConfig(
-        #    _('Add lightning requests to bitcoin URIs'), self.config.cv.WALLET_BIP21_LIGHTNING,
-        #    tooltip=_('This may result in large QR codes'),
-        #    callback=self.update_current_request)
         self.qr_menu_action = menu.addToggle(_("Show detached QR code window"), self.window.toggle_qr_window)
         menu.addAction(_("Import requests"), self.window.import_requests)
         menu.addAction(_("Export requests"), self.window.export_requests)
@@ -217,8 +190,6 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
             _('For on-chain requests, the address gets reserved until expiration. After that, it might get reused.'), ' ',
             _('The bitcoin address never expires and will always be part of this electrum wallet.'), ' ',
             _('You can reuse a bitcoin address any number of times but it is not good for your privacy.'),
-            #'\n\n',
-            #_('For Lightning requests, payments will not be accepted after the expiration.'),
         ])
         expiry = self.config.WALLET_PAYREQ_EXPIRY_SECONDS
         v = self.window.query_choice(msg, pr_expiration_values, title=_('Expiry'), default_choice=expiry)
@@ -227,26 +198,18 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         self.config.WALLET_PAYREQ_EXPIRY_SECONDS = v
         self.update_expiry_text()
 
-    def on_toggle_bolt11_fallback(self):
-        if not self.wallet.lnworker:
-            return
-        self.wallet.lnworker.clear_invoices_cache()
-        self.update_current_request()
-
     def update_view_button(self):
         i = self.config.GUI_QT_RECEIVE_TABS_INDEX
         if i == 0:
             icon, text = read_QIcon("link.png"), _('Bitcoin URI')
         elif i == 1:
             icon, text = read_QIcon("bitcoin.png"), _('Address')
-        elif i == 2:
-            icon, text = read_QIcon("lightning.png"), _('Lightning')
         self.toggle_view_button.setText(text)
         self.toggle_view_button.setIcon(icon)
 
     def toggle_view(self):
         i = self.config.GUI_QT_RECEIVE_TABS_INDEX
-        i = (i + 1) % (3 if self.wallet.has_lightning() else 2)
+        i = (i + 1) % 2
         self.config.GUI_QT_RECEIVE_TABS_INDEX = i
         self.update_current_request()
         self.update_view_button()
@@ -276,24 +239,14 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         req = self.wallet.get_request(key) if key else None
         if req is None:
             self.receive_e.setText('')
-            self.addr = self.URI = self.lnaddr = ''
-            self.address_help = self.URI_help = self.ln_help = ''
+            self.addr = self.URI = ''
+            self.address_help = self.URI_help = ''
             return
         help_texts = self.wallet.get_help_texts_for_receive_request(req)
         self.addr = (req.get_address() or '') if not help_texts.address_is_error else ''
         self.URI = (self.wallet.get_request_URI(req) or '') if not help_texts.URI_is_error else ''
-        self.lnaddr = self.wallet.get_bolt11_invoice(req) if not help_texts.ln_is_error else ''
         self.address_help = help_texts.address_help
         self.URI_help = help_texts.URI_help
-        self.ln_help = help_texts.ln_help
-        can_rebalance = help_texts.can_rebalance()
-        can_swap = help_texts.can_swap()
-        self.receive_rebalance_button.suggestion = help_texts.ln_rebalance_suggestion
-        self.receive_swap_button.suggestion = help_texts.ln_swap_suggestion
-        self.receive_rebalance_button.setVisible(can_rebalance)
-        self.receive_swap_button.setVisible(can_swap)
-        self.receive_rebalance_button.setEnabled(can_rebalance and self.window.num_tasks() == 0)
-        self.receive_swap_button.setEnabled(can_swap and self.window.num_tasks() == 0)
         text, data, help_text, title = self.get_tab_data()
         self.receive_e.setText(text)
         self.receive_qr.setData(data)
@@ -315,10 +268,6 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
             out = self.URI, self.URI, self.URI_help, _('Bitcoin URI')
         elif i == 1:
             out = self.addr, self.addr, self.address_help, _('Address')
-        elif i == 2:
-            # encode lightning invoices as uppercase so QR encoding can use
-            # alphanumeric mode; resulting in smaller QR codes
-            out = self.lnaddr, self.lnaddr.upper(), self.ln_help, _('Lightning Request')
         return out
 
     def update_receive_qr_window(self):
@@ -333,14 +282,11 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
         asset = self.asset_chooser.asset
 
         if amount_sat and amount_sat < self.wallet.dust_threshold():
-            address = None
-            if not self.wallet.has_lightning():
-                self.show_error(_('Amount too small to be received onchain'))
-                return
-        else:
-            address = self.get_bitcoin_address_for_request(amount_sat)
-            if not address:
-                return
+            self.show_error(_('Amount too small to be received onchain'))
+            return
+        address = self.get_bitcoin_address_for_request(amount_sat)
+        if not address:
+            return
             self.window.address_list.update()
 
         # generate even if we cannot receive
@@ -384,8 +330,8 @@ class ReceiveTab(QWidget, MessageBoxMixin, Logger):
 
     def do_clear(self):
         self.receive_e.setText('')
-        self.addr = self.URI = self.lnaddr = ''
-        self.address_help = self.URI_help = self.ln_help = ''
+        self.addr = self.URI = ''
+        self.address_help = self.URI_help = ''
         self.receive_widget.setVisible(False)
         self.toggle_qr_button.setEnabled(False)
         self.toggle_view_button.setEnabled(False)

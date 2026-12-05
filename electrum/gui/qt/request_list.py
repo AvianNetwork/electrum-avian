@@ -58,7 +58,6 @@ class RequestList(MyTreeView):
         ASSET = enum.auto()
         STATUS = enum.auto()
         ADDRESS = enum.auto()
-        LN_RHASH = enum.auto()
 
     headers = {
         Columns.DATE: _('Date'),
@@ -67,11 +66,10 @@ class RequestList(MyTreeView):
         Columns.ASSET: _('Asset'),
         Columns.STATUS: _('Status'),
         Columns.ADDRESS: _('Address'),
-        Columns.LN_RHASH: 'LN RHASH',
     }
     filter_columns = [
         Columns.DATE, Columns.DESCRIPTION, Columns.AMOUNT,
-        Columns.ADDRESS, Columns.LN_RHASH, Columns.ASSET
+        Columns.ADDRESS, Columns.ASSET
     ]
 
     def __init__(self, receive_tab: 'ReceiveTab'):
@@ -156,7 +154,6 @@ class RequestList(MyTreeView):
             labels[self.Columns.ASSET] = asset or ""
             labels[self.Columns.STATUS] = status_str
             labels[self.Columns.ADDRESS] = req.get_address() or ""
-            labels[self.Columns.LN_RHASH] = req.rhash if req.is_lightning() else ""
             items = [QStandardItem(e) for e in labels]
             self.set_editability(items)
             #items[self.Columns.DATE].setData(request_type, ROLE_REQUEST_TYPE)
@@ -205,8 +202,6 @@ class RequestList(MyTreeView):
             copy_menu.addAction(_("Address"), lambda: self.main_window.do_copy(req.get_address(), title='Bitcoin Address'))
         if URI := self.wallet.get_request_URI(req):
             copy_menu.addAction(_("Bitcoin URI"), lambda: self.main_window.do_copy(URI, title='Bitcoin URI'))
-        if req.is_lightning():
-            copy_menu.addAction(_("Lightning Request"), lambda: self.main_window.do_copy(self.wallet.get_bolt11_invoice(req), title='Lightning Request'))
         #if 'view_url' in req:
         #    menu.addAction(_("View in web browser"), lambda: webopen(req['view_url']))
         menu.addAction(_("Delete"), lambda: self.delete_requests([key]))

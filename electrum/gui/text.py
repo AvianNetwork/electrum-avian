@@ -40,14 +40,6 @@ def parse_bip21(text):
         return
 
 
-def parse_bolt11(text):
-    from electrum.lnaddr import lndecode
-    try:
-        return lndecode(text)
-    except Exception:
-        return
-
-
 class ElectrumGui(BaseElectrumGui, EventListener):
 
     def __init__(self, *, config: 'SimpleConfig', daemon: 'Daemon', plugins: 'Plugins'):
@@ -83,7 +75,6 @@ class ElectrumGui(BaseElectrumGui, EventListener):
         self.set_cursor(0)
         self.w = curses.newwin(10, 50, 5, 5)
 
-        self.lightning_invoice = None
         self.tab = 0
         self.pos = 0
         self.popup_pos = 0
@@ -96,11 +87,10 @@ class ElectrumGui(BaseElectrumGui, EventListener):
         self.str_recv_description = ""
         self.str_recv_amount = ""
         self.str_recv_expiry = ""
-        self.channel_ids = []
         self.requests = []
 
         self.register_callbacks()
-        self.tab_names = [_("History"), _("Send"), _("Receive"), _("Addresses"), _("Coins"), _("Channels"), _("Contacts"), _("Banner")]
+        self.tab_names = [_("History"), _("Send"), _("Receive"), _("Addresses"), _("Coins"), _("Contacts"), _("Banner")]
         self.num_tabs = len(self.tab_names)
         self.need_update = False
 
@@ -168,15 +158,10 @@ class ElectrumGui(BaseElectrumGui, EventListener):
         for item in self.wallet.get_full_history().values():
             amount_sat = item['value'].value
             balance_sat += amount_sat
-            if item.get('lightning'):
-                timestamp = item['timestamp']
-                label = self.wallet.get_label_for_rhash(item['payment_hash'])
-                self.txid.insert(0, item['payment_hash'])
-            else:
-                conf = item['confirmations']
-                timestamp = item['timestamp'] if conf > 0 else 0
-                label = self.wallet.get_label_for_txid(item['txid'])
-                self.txid.insert(0, item['txid'])
+            conf = item['confirmations']
+            timestamp = item['timestamp'] if conf > 0 else 0
+            label = self.wallet.get_label_for_txid(item['txid'])
+            self.txid.insert(0, item['txid'])
             if timestamp:
                 time_str = datetime.datetime.fromtimestamp(timestamp).isoformat(' ')[:-3]
             else:
@@ -327,19 +312,6 @@ class ElectrumGui(BaseElectrumGui, EventListener):
             self.config.format_amount(utxo.value_sats(), whitespaces=True)
         ) for utxo in utxos]
         self.print_list(2, x, sorted(messages), fmt % ("Outpoint", "Description", "Balance"))
-
-    def print_channels(self):
-        if not self.wallet.lnworker:
-            return
-        fmt = "%-35s  %-10s  %-30s"
-        channels = self.wallet.lnworker.get_channel_objects()
-        messages = []
-        channel_ids = []
-        for chan in channels.values():
-            channel_ids.append(chan.short_id_for_GUI())
-            messages.append(fmt % (chan.short_id_for_GUI(), self.config.format_amount(chan.get_capacity()), chan.get_state().name))
-        self.channel_ids = channel_ids
-        self.print_list(2, 1, messages, fmt % ("Scid", "Capacity", "State"))
 
     def print_send_tab(self):
         self.stdscr.clear()
@@ -510,10 +482,6 @@ class ElectrumGui(BaseElectrumGui, EventListener):
     def run_utxos_tab(self, c):
         pass
 
-    def run_channels_tab(self, c):
-        if c == 10:
-            out = self.run_popup('Channel Details', ['Short channel ID:', self.channel_ids[self.pos]])
-
     def run_banner_tab(self, c):
         self.show_message(repr(c))
         pass
@@ -528,9 +496,8 @@ class ElectrumGui(BaseElectrumGui, EventListener):
                 self.run_tab(2, self.print_receive_tab,   self.run_receive_tab)
                 self.run_tab(3, self.print_addresses,     self.run_addresses_tab)
                 self.run_tab(4, self.print_utxos,         self.run_utxos_tab)
-                self.run_tab(5, self.print_channels,      self.run_channels_tab)
-                self.run_tab(6, self.print_contacts,      self.run_contacts_tab)
-                self.run_tab(7, self.print_banner,        self.run_banner_tab)
+                self.run_tab(5, self.print_contacts,      self.run_contacts_tab)
+                self.run_tab(6, self.print_banner,        self.run_banner_tab)
         except curses.error as e:
             raise Exception("Error with curses. Is your screen too small?") from e
         finally:
@@ -552,13 +519,11 @@ class ElectrumGui(BaseElectrumGui, EventListener):
             self.show_message(_('Invalid Amount'))
             return
         if amount_sat < self.wallet.dust_threshold():
-            address = None
-            if not self.wallet.has_lightning():
-                return
-        else:
-            address = self.wallet.get_unused_address()
-            if not address:
-                return
+            self.show_message(_('Amount too small to be received onchain'))
+            return
+        address = self.wallet.get_unused_address()
+        if not address:
+            return
         message = self.str_recv_description
         expiry = self.config.WALLET_PAYREQ_EXPIRY_SECONDS
         raise NotImplementedError()
@@ -580,19 +545,11 @@ class ElectrumGui(BaseElectrumGui, EventListener):
             return
         if is_address(text):
             self.str_recipient = text
-            self.lightning_invoice = None
         elif out := parse_bip21(text):
             amount_sat = out.get('amount')
             self.str_amount = self.config.format_amount(amount_sat) if amount_sat is not None else ''
             self.str_recipient = out.get('address') or ''
             self.str_description = out.get('message') or ''
-            self.lightning_invoice = None
-        elif lnaddr := parse_bolt11(text):
-            amount_sat = lnaddr.get_amount_sat()
-            self.str_recipient = lnaddr.pubkey.serialize().hex()
-            self.str_description = lnaddr.get_description()
-            self.str_amount = self.config.format_amount(amount_sat) if amount_sat is not None else ''
-            self.lightning_invoice = text
         else:
             self.show_message(_('Could not parse clipboard text') + '\n\n' + text[0:20] + '...')
 
@@ -605,16 +562,7 @@ class ElectrumGui(BaseElectrumGui, EventListener):
         return int(power * x)
 
     def read_invoice(self):
-        if self.lightning_invoice:
-            invoice = Invoice.from_bech32(self.lightning_invoice)
-            if invoice.amount_msat is None:
-                amount_sat = self.parse_amount(self.str_amount)
-                if amount_sat:
-                    invoice.set_amount_msat(int(amount_sat * 1000))
-                else:
-                    self.show_error(_('No amount'))
-                    return
-        elif is_address(self.str_recipient):
+        if is_address(self.str_recipient):
             amount_sat = self.parse_amount(self.str_amount)
             scriptpubkey = bytes.fromhex(address_to_script(self.str_recipient))
             outputs = [PartialTxOutput(scriptpubkey=scriptpubkey, value=amount_sat)]
@@ -646,28 +594,7 @@ class ElectrumGui(BaseElectrumGui, EventListener):
         self.do_pay_invoice(invoice)
 
     def do_pay_invoice(self, invoice):
-        if invoice.is_lightning():
-            self.pay_lightning_invoice(invoice)
-        else:
-            self.pay_onchain_dialog(invoice)
-
-    def pay_lightning_invoice(self, invoice):
-        amount_msat = invoice.get_amount_msat()
-        msg = _("Pay lightning invoice?")
-        #+ '\n\n' + _("This will send {}?").format(self.format_amount_and_units(Decimal(amount_msat)/1000))
-        if not self.question(msg):
-            return
-        self.save_pending_invoice(invoice)
-        coro = self.wallet.lnworker.pay_invoice(invoice.lightning_invoice, amount_msat=amount_msat)
-
-        #self.window.run_coroutine_from_thread(coro, _('Sending payment'))
-        self.show_message(_("Please wait..."), getchar=False)
-        try:
-            self.network.run_from_another_thread(coro)
-        except Exception as e:
-            self.show_message(str(e))
-        else:
-            self.show_message(_('Payment sent.'))
+        self.pay_onchain_dialog(invoice)
 
     def pay_onchain_dialog(self, invoice):
         if self.wallet.has_password():
@@ -860,16 +787,12 @@ class ElectrumGui(BaseElectrumGui, EventListener):
         req = self.wallet.get_request(key)
         addr = req.get_address() or ''
         URI = self.wallet.get_request_URI(req) or ''
-        lnaddr = req.lightning_invoice or ''
         w = curses.newwin(self.maxy - 2, self.maxx - 2, 1, 1)
         pos = 4
         while True:
             if pos == 1:
                 text = URI
                 data = URI
-            elif pos == 2:
-                text = lnaddr
-                data = lnaddr.upper()
             else:
                 text = addr
                 data = addr
@@ -884,9 +807,6 @@ class ElectrumGui(BaseElectrumGui, EventListener):
             w.addstr(y, 2, "URI")
             h2 = self.print_textbox(w, y, 13, URI, pos==1)
             y += h2 + 2
-            w.addstr(y, 2, "Lightning")
-            h3 = self.print_textbox(w, y, 13, lnaddr, pos==2)
-            y += h3 + 2
             lines = self.get_qr(data)
             qr_width = len(lines) * 2
             x = self.maxx - qr_width
@@ -903,7 +823,7 @@ class ElectrumGui(BaseElectrumGui, EventListener):
             elif c in [curses.KEY_DOWN, 9]:
                 pos +=1
             elif c == 10:
-                if pos in [0,1,2]:
+                if pos in [0,1]:
                     pyperclip.copy(text)
                     self.show_message('Text copied to clipboard')
                 elif pos == 3:

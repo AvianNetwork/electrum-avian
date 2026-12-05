@@ -465,8 +465,6 @@ class NewWalletWizard(AbstractWizard):
                 db.put('keystore', k.dump())
             db.put('addresses', addresses)
 
-        if k and k.can_have_deterministic_lightning_xprv():
-            db.put('lightning_xprv', k.get_lightning_xprv(data['password'] if data['encrypt'] else None))
 
         db.load_plugins()
         db.write()

@@ -47,7 +47,7 @@ from electrum.util import quantize_feerate
 from electrum import bitcoin, constants
 
 from electrum.asset import BaseAssetVoutInformation, AssetVoutType, get_asset_info_from_script
-from electrum.bitcoin import base_encode, NLOCKTIME_BLOCKHEIGHT_MAX, opcodes, hash160_to_b58_address, DummyAddress
+from electrum.bitcoin import base_encode, NLOCKTIME_BLOCKHEIGHT_MAX, opcodes, hash160_to_b58_address
 from electrum.i18n import _
 from electrum.plugin import run_hook
 from electrum import simple_config
@@ -126,8 +126,6 @@ class TxInOutWidget(QWidget):
             legend=_("Burn Address"), color=ColorScheme.RED, tooltip=_("Known burn address"))
         self.txo_color_2fa = TxOutputColoring(
             legend=_("TrustedCoin (2FA) batch fee"), color=ColorScheme.BLUE, tooltip=_("TrustedCoin (2FA) fee for the next batch of transactions"))
-        self.txo_color_swap = TxOutputColoring(
-            legend=_("Submarine swap address"), color=ColorScheme.BLUE, tooltip=_("Submarine swap address"))
         self.outputs_header = QLabel()
         self.outputs_textedit = QTextBrowserWithDefaultSize(750, 100)
         self.outputs_textedit.setOpenLinks(False)  # disable automatic link opening
@@ -145,7 +143,6 @@ class TxInOutWidget(QWidget):
         outheader_hbox.addWidget(self.txo_color_change.legend_label)
         outheader_hbox.addWidget(self.txo_color_burn.legend_label)
         outheader_hbox.addWidget(self.txo_color_2fa.legend_label)
-        outheader_hbox.addWidget(self.txo_color_swap.legend_label)
 
         vbox = QVBoxLayout()
         vbox.addLayout(self.inheader_hbox)
@@ -171,10 +168,9 @@ class TxInOutWidget(QWidget):
         lnk.setToolTip(_('Click to open, right-click for menu'))
         lnk.setAnchor(True)
         lnk.setUnderlineStyle(QTextCharFormat.SingleUnderline)
-        tf_used_recv, tf_used_change, tf_used_2fa, tf_used_burn, tf_used_swap = False, False, False, False, False
+        tf_used_recv, tf_used_change, tf_used_2fa, tf_used_burn = False, False, False, False
         def addr_text_format(addr: str) -> QTextCharFormat:
-            nonlocal tf_used_recv, tf_used_change, tf_used_2fa, tf_used_burn, tf_used_swap
-            sm = self.wallet.lnworker.swap_manager if self.wallet.lnworker else None
+            nonlocal tf_used_recv, tf_used_change, tf_used_2fa, tf_used_burn
             if self.wallet.is_mine(addr):
                 if self.wallet.is_change(addr):
                     tf_used_change = True
@@ -187,9 +183,6 @@ class TxInOutWidget(QWidget):
                 fmt.setAnchor(True)
                 fmt.setUnderlineStyle(QTextCharFormat.SingleUnderline)
                 return fmt
-            elif sm and sm.is_lockup_address_for_a_swap(addr) or addr == DummyAddress.SWAP:
-                tf_used_swap = True
-                return self.txo_color_swap.text_char_format
             elif self.wallet.is_billing_address(addr):
                 tf_used_2fa = True
                 return self.txo_color_2fa.text_char_format
@@ -384,7 +377,6 @@ class TxInOutWidget(QWidget):
         self.txo_color_change.legend_label.setVisible(tf_used_change)
         self.txo_color_burn.legend_label.setVisible(tf_used_burn)
         self.txo_color_2fa.legend_label.setVisible(tf_used_2fa)
-        self.txo_color_swap.legend_label.setVisible(tf_used_swap)
 
     def _open_internal_link(self, target):
         """Accepts either a str txid, str address, or a QUrl which should be
@@ -878,14 +870,6 @@ class TxDialog(QDialog, MessageBoxMixin):
         if (txid is not None and fx.is_enabled() and amount is not None):
             tx_item_fiat = self.wallet.get_tx_item_fiat(
                 tx_hash=txid, amount_sat=abs(amount), fx=fx, tx_fee=fee)
-        lnworker_history = self.wallet.lnworker.get_onchain_history() if self.wallet.lnworker else {}
-        if txid in lnworker_history:
-            item = lnworker_history[txid]
-            ln_amount = item['amount_msat'] / 1000
-            if amount is None:
-                tx_mined_status = self.wallet.adb.get_tx_height(txid)
-        else:
-            ln_amount = None
         self.broadcast_button.setEnabled(tx_details.can_broadcast)
         can_sign = not self.tx.is_complete() and \
             (self.wallet.can_sign(self.tx) or bool(self.external_keypairs))
@@ -930,7 +914,7 @@ class TxDialog(QDialog, MessageBoxMixin):
                                             .format(tx_mined_status.height))
         else:
             self.block_height_label.hide()
-        if amount is None and ln_amount is None:
+        if amount is None:
             amount_str = _("Transaction unrelated to your wallet")
         elif amount is None:
             amount_str = ''
@@ -985,26 +969,12 @@ class TxDialog(QDialog, MessageBoxMixin):
             self.fee_warning_icon.setVisible(bool(risk_of_burning_coins))
         self.fee_label.setText(fee_str)
         self.size_label.setText(size_str)
-        if ln_amount is None or ln_amount == 0:
-            ln_amount_str = ''
-        elif ln_amount > 0:
-            ln_amount_str = _('Amount received in channels') + ': ' + format_amount(ln_amount) + ' ' + base_unit
-        else:
-            assert ln_amount < 0, f"{ln_amount!r}"
-            ln_amount_str = _('Amount withdrawn from channels') + ': ' + format_amount(-ln_amount) + ' ' + base_unit
-        if ln_amount_str:
-            self.ln_amount_label.setText(ln_amount_str)
-        else:
-            self.ln_amount_label.hide()
         show_psbt_only_widgets = isinstance(self.tx, PartialTransaction)
         for widget in self.psbt_only_widgets:
             if isinstance(widget, QMenu):
                 widget.menuAction().setVisible(show_psbt_only_widgets)
             else:
                 widget.setVisible(show_psbt_only_widgets)
-        if tx_details.is_lightning_funding_tx:
-            self._ptx_join_txs_action.setEnabled(False)  # would change txid
-
         self.save_button.setEnabled(tx_details.can_save_as_local)
         if tx_details.can_save_as_local:
             self.save_button.setToolTip(_("Add transaction to history, without broadcasting it"))
@@ -1028,8 +998,6 @@ class TxDialog(QDialog, MessageBoxMixin):
         vbox_left.addWidget(self.date_label)
         self.amount_label = TxDetailLabel()
         vbox_left.addWidget(self.amount_label)
-        self.ln_amount_label = TxDetailLabel()
-        vbox_left.addWidget(self.ln_amount_label)
 
         fee_hbox = QHBoxLayout()
         self.fee_label = TxDetailLabel()

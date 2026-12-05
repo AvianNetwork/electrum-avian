@@ -559,8 +559,6 @@ class BaseWizard(Logger):
             k = keystore.from_bip43_rootseed(root_seed, derivation, xtype='standard', seed=seed, passphrase=passphrase)
         else:
             k = keystore.from_seed(seed, passphrase, self.wallet_type == 'multisig')
-        if k.can_have_deterministic_lightning_xprv():
-            self.data['lightning_xprv'] = k.get_lightning_xprv(None)
         self.on_keystore(k)
 
     def on_bip43(self, root_seed, derivation, script_type, *, seed=None, passphrase=None):

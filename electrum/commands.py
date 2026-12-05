@@ -55,15 +55,10 @@ from .synchronizer import Notifier
 from .wallet import Abstract_Wallet, create_new_wallet, restore_wallet_from_text, Deterministic_Wallet
 from .address_synchronizer import TX_HEIGHT_LOCAL
 from .mnemonic import Mnemonic
-from .lnutil import SENT, RECEIVED
-from .lnutil import LnFeatures
-from .lnutil import extract_nodeid
-from .lnpeer import channel_id_from_funding_tx
 from .plugin import run_hook, DeviceMgr, Plugins
 from .version import ELECTRUM_VERSION
 from .simple_config import SimpleConfig
 from .invoices import Invoice
-from . import submarine_swaps
 from . import GuiImportError
 from . import crypto
 from . import constants
@@ -98,7 +93,6 @@ class Command:
         self.requires_network = 'n' in s
         self.requires_wallet = 'w' in s
         self.requires_password = 'p' in s
-        self.requires_lightning = 'l' in s
         self.description = func.__doc__
         self.help = self.description.split('.')[0] if self.description else None
         varnames = func.__code__.co_varnames[1:func.__code__.co_argcount]
@@ -157,8 +151,6 @@ def command(s):
                 raise Exception('wallet not loaded')
             if cmd.requires_password and password is None and wallet.has_password():
                 raise Exception('Password required')
-            if cmd.requires_lightning and (not wallet or not wallet.has_lightning()):
-                raise Exception('Lightning not enabled in this wallet')
             return await func(*args, **kwargs)
         return func_wrapper
     return decorator
@@ -554,14 +546,11 @@ class Commands:
     async def getbalance(self, wallet: Abstract_Wallet = None):
         """Return the balance of your wallet. """
         c, u, x = wallet.get_balance()
-        l = wallet.lnworker.get_balance() if wallet.lnworker else None
         out = {"confirmed": str(to_decimal(c)/COIN)}
         if u:
             out["unconfirmed"] = str(to_decimal(u)/COIN)
         if x:
             out["unmatured"] = str(to_decimal(x)/COIN)
-        if l:
-            out["lightning"] = str(to_decimal(l)/COIN)
         return out
 
     @command('n')
@@ -825,12 +814,6 @@ class Commands:
         if not unsigned:
             wallet.sign_transaction(new_tx, password)
         return new_tx.serialize()
-
-    @command('wl')
-    async def lightning_history(self, show_fiat=False, wallet: Abstract_Wallet = None):
-        """ lightning history """
-        lightning_history = wallet.lnworker.get_history() if wallet.lnworker else []
-        return json_normalize(lightning_history)
 
     @command('w')
     async def setlabel(self, key, label, wallet: Abstract_Wallet = None):
@@ -1121,243 +1104,6 @@ class Commands:
         # for the python console
         return sorted(known_commands.keys())
 
-    # lightning network commands
-    @command('wnl')
-    async def add_peer(self, connection_string, timeout=20, gossip=False, wallet: Abstract_Wallet = None):
-        lnworker = self.network.lngossip if gossip else wallet.lnworker
-        await lnworker.add_peer(connection_string)
-        return True
-
-    @command('wnl')
-    async def list_peers(self, gossip=False, wallet: Abstract_Wallet = None):
-        lnworker = self.network.lngossip if gossip else wallet.lnworker
-        return [{
-            'node_id':p.pubkey.hex(),
-            'address':p.transport.name(),
-            'initialized':p.is_initialized(),
-            'features': str(LnFeatures(p.features)),
-            'channels': [c.funding_outpoint.to_str() for c in p.channels.values()],
-        } for p in lnworker.peers.values()]
-
-    @command('wpnl')
-    async def open_channel(self, connection_string, amount, push_amount=0, password=None, wallet: Abstract_Wallet = None):
-        funding_sat = satoshis(amount)
-        push_sat = satoshis(push_amount)
-        coins = wallet.get_spendable_coins(None)
-        node_id, rest = extract_nodeid(connection_string)
-        funding_tx = wallet.lnworker.mktx_for_open_channel(
-            coins=coins,
-            funding_sat=funding_sat,
-            node_id=node_id,
-            fee_est=None)
-        chan, funding_tx = await wallet.lnworker._open_channel_coroutine(
-            connect_str=connection_string,
-            funding_tx=funding_tx,
-            funding_sat=funding_sat,
-            push_sat=push_sat,
-            password=password)
-        return chan.funding_outpoint.to_str()
-
-    @command('')
-    async def decode_invoice(self, invoice: str):
-        invoice = Invoice.from_bech32(invoice)
-        return invoice.to_debug_json()
-
-    @command('wnl')
-    async def lnpay(self, invoice, timeout=120, wallet: Abstract_Wallet = None):
-        lnworker = wallet.lnworker
-        lnaddr = lnworker._check_invoice(invoice)
-        payment_hash = lnaddr.paymenthash
-        wallet.save_invoice(Invoice.from_bech32(invoice))
-        success, log = await lnworker.pay_invoice(invoice)
-        return {
-            'payment_hash': payment_hash.hex(),
-            'success': success,
-            'preimage': lnworker.get_preimage(payment_hash).hex() if success else None,
-            'log': [x.formatted_tuple() for x in log]
-        }
-
-    @command('wl')
-    async def nodeid(self, wallet: Abstract_Wallet = None):
-        listen_addr = self.config.LIGHTNING_LISTEN
-        return wallet.lnworker.node_keypair.pubkey.hex() + (('@' + listen_addr) if listen_addr else '')
-
-    @command('wl')
-    async def list_channels(self, wallet: Abstract_Wallet = None):
-        # FIXME: we need to be online to display capacity of backups
-        from .lnutil import LOCAL, REMOTE, format_short_channel_id
-        channels = list(wallet.lnworker.channels.items())
-        backups = list(wallet.lnworker.channel_backups.items())
-        return [
-            {
-                'type': 'CHANNEL',
-                'short_channel_id': format_short_channel_id(chan.short_channel_id) if chan.short_channel_id else None,
-                'channel_id': chan.channel_id.hex(),
-                'channel_point': chan.funding_outpoint.to_str(),
-                'state': chan.get_state().name,
-                'peer_state': chan.peer_state.name,
-                'remote_pubkey': chan.node_id.hex(),
-                'local_balance': chan.balance(LOCAL)//1000,
-                'remote_balance': chan.balance(REMOTE)//1000,
-                'local_ctn': chan.get_latest_ctn(LOCAL),
-                'remote_ctn': chan.get_latest_ctn(REMOTE),
-                'local_reserve': chan.config[REMOTE].reserve_sat, # their config has our reserve
-                'remote_reserve': chan.config[LOCAL].reserve_sat,
-                'local_unsettled_sent': chan.balance_tied_up_in_htlcs_by_direction(LOCAL, direction=SENT) // 1000,
-                'remote_unsettled_sent': chan.balance_tied_up_in_htlcs_by_direction(REMOTE, direction=SENT) // 1000,
-            } for channel_id, chan in channels
-        ] + [
-            {
-                'type': 'BACKUP',
-                'short_channel_id': format_short_channel_id(chan.short_channel_id) if chan.short_channel_id else None,
-                'channel_id': chan.channel_id.hex(),
-                'channel_point': chan.funding_outpoint.to_str(),
-                'state': chan.get_state().name,
-            } for channel_id, chan in backups
-        ]
-
-    @command('wnl')
-    async def enable_htlc_settle(self, b: bool, wallet: Abstract_Wallet = None):
-        wallet.lnworker.enable_htlc_settle = b
-
-    @command('n')
-    async def clear_ln_blacklist(self):
-        if self.network.path_finder:
-            self.network.path_finder.clear_blacklist()
-
-    @command('n')
-    async def reset_liquidity_hints(self):
-        if self.network.path_finder:
-            self.network.path_finder.liquidity_hints.reset_liquidity_hints()
-            self.network.path_finder.clear_blacklist()
-
-    @command('wnl')
-    async def close_channel(self, channel_point, force=False, wallet: Abstract_Wallet = None):
-        txid, index = channel_point.split(':')
-        chan_id, _ = channel_id_from_funding_tx(txid, int(index))
-        coro = wallet.lnworker.force_close_channel(chan_id) if force else wallet.lnworker.close_channel(chan_id)
-        return await coro
-
-    @command('wnl')
-    async def request_force_close(self, channel_point, connection_string=None, wallet: Abstract_Wallet = None):
-        """
-        Requests the remote to force close a channel.
-        If a connection string is passed, can be used without having state or any backup for the channel.
-        Assumes that channel was originally opened with the same local peer (node_keypair).
-        """
-        txid, index = channel_point.split(':')
-        chan_id, _ = channel_id_from_funding_tx(txid, int(index))
-        await wallet.lnworker.request_force_close(chan_id, connect_str=connection_string)
-
-    @command('wl')
-    async def export_channel_backup(self, channel_point, wallet: Abstract_Wallet = None):
-        txid, index = channel_point.split(':')
-        chan_id, _ = channel_id_from_funding_tx(txid, int(index))
-        return wallet.lnworker.export_channel_backup(chan_id)
-
-    @command('wl')
-    async def import_channel_backup(self, encrypted, wallet: Abstract_Wallet = None):
-        return wallet.lnworker.import_channel_backup(encrypted)
-
-    @command('wnl')
-    async def get_channel_ctx(self, channel_point, iknowwhatimdoing=False, wallet: Abstract_Wallet = None):
-        """ return the current commitment transaction of a channel """
-        if not iknowwhatimdoing:
-            raise Exception("WARNING: this command is potentially unsafe.\n"
-                            "To proceed, try again, with the --iknowwhatimdoing option.")
-        txid, index = channel_point.split(':')
-        chan_id, _ = channel_id_from_funding_tx(txid, int(index))
-        chan = wallet.lnworker.channels[chan_id]
-        tx = chan.force_close_tx()
-        return tx.serialize()
-
-    @command('wnl')
-    async def get_watchtower_ctn(self, channel_point, wallet: Abstract_Wallet = None):
-        """ return the local watchtower's ctn of channel. used in regtests """
-        return await self.network.local_watchtower.sweepstore.get_ctn(channel_point, None)
-
-    @command('wnl')
-    async def rebalance_channels(self, from_scid, dest_scid, amount, wallet: Abstract_Wallet = None):
-        """
-        Rebalance channels.
-        If trampoline is used, channels must be with different trampolines.
-        """
-        from .lnutil import ShortChannelID
-        from_scid = ShortChannelID.from_str(from_scid)
-        dest_scid = ShortChannelID.from_str(dest_scid)
-        from_channel = wallet.lnworker.get_channel_by_short_id(from_scid)
-        dest_channel = wallet.lnworker.get_channel_by_short_id(dest_scid)
-        amount_sat = satoshis(amount)
-        success, log = await wallet.lnworker.rebalance_channels(
-            from_channel,
-            dest_channel,
-            amount_msat=amount_sat * 1000,
-        )
-        return {
-            'success': success,
-            'log': [x.formatted_tuple() for x in log]
-        }
-
-    @command('wnpl')
-    async def normal_swap(self, onchain_amount, lightning_amount, password=None, wallet: Abstract_Wallet = None):
-        """
-        Normal submarine swap: send on-chain BTC, receive on Lightning
-        Note that your funds will be locked for 24h if you do not have enough incoming capacity.
-        """
-        sm = wallet.lnworker.swap_manager
-        if lightning_amount == 'dryrun':
-            await sm.get_pairs()
-            onchain_amount_sat = satoshis(onchain_amount)
-            lightning_amount_sat = sm.get_recv_amount(onchain_amount_sat, is_reverse=False)
-            txid = None
-        elif onchain_amount == 'dryrun':
-            await sm.get_pairs()
-            lightning_amount_sat = satoshis(lightning_amount)
-            onchain_amount_sat = sm.get_send_amount(lightning_amount_sat, is_reverse=False)
-            txid = None
-        else:
-            lightning_amount_sat = satoshis(lightning_amount)
-            onchain_amount_sat = satoshis(onchain_amount)
-            txid = await wallet.lnworker.swap_manager.normal_swap(
-                lightning_amount_sat=lightning_amount_sat,
-                expected_onchain_amount_sat=onchain_amount_sat,
-                password=password,
-            )
-        return {
-            'txid': txid,
-            'lightning_amount': format_satoshis(lightning_amount_sat),
-            'onchain_amount': format_satoshis(onchain_amount_sat),
-        }
-
-    @command('wnl')
-    async def reverse_swap(self, lightning_amount, onchain_amount, wallet: Abstract_Wallet = None):
-        """Reverse submarine swap: send on Lightning, receive on-chain
-        """
-        sm = wallet.lnworker.swap_manager
-        if onchain_amount == 'dryrun':
-            await sm.get_pairs()
-            lightning_amount_sat = satoshis(lightning_amount)
-            onchain_amount_sat = sm.get_recv_amount(lightning_amount_sat, is_reverse=True)
-            funding_txid = None
-        elif lightning_amount == 'dryrun':
-            await sm.get_pairs()
-            onchain_amount_sat = satoshis(onchain_amount)
-            lightning_amount_sat = sm.get_send_amount(onchain_amount_sat, is_reverse=True)
-            funding_txid = None
-        else:
-            lightning_amount_sat = satoshis(lightning_amount)
-            claim_fee = sm.get_claim_fee()
-            onchain_amount_sat = satoshis(onchain_amount) + claim_fee
-            funding_txid = await wallet.lnworker.swap_manager.reverse_swap(
-                lightning_amount_sat=lightning_amount_sat,
-                expected_onchain_amount_sat=onchain_amount_sat,
-            )
-        return {
-            'funding_txid': funding_txid,
-            'lightning_amount': format_satoshis(lightning_amount_sat),
-            'onchain_amount': format_satoshis(onchain_amount_sat),
-        }
-
     @command('n')
     async def convert_currency(self, from_amount=1, from_ccy = '', to_ccy = ''):
         """Converts the given amount of currency to another using the
@@ -1420,8 +1166,6 @@ param_descriptions = {
     'amount': 'Amount to be sent (in BTC). Type \'!\' to send the maximum available.',
     'outputs': 'list of ["address", amount]',
     'redeem_script': 'redeem script (hexadecimal)',
-    'lightning_amount': "Amount sent or received in a submarine swap. Set it to 'dryrun' to receive a value",
-    'onchain_amount': "Amount sent or received in a submarine swap. Set it to 'dryrun' to receive a value",
 }
 
 command_options = {
@@ -1470,8 +1214,6 @@ command_options = {
     'from_height': (None, "Only show transactions that confirmed after given block height"),
     'to_height':   (None, "Only show transactions that confirmed before given block height"),
     'iknowwhatimdoing': (None, "Acknowledge that I understand the full implications of what I am about to do"),
-    'gossip':      (None, "Apply command to gossip node instead of wallet"),
-    'connection_string':      (None, "Lightning network node ID or network address"),
     'new_fee_rate': (None, "The Updated/Increased Transaction fee rate (in sat/byte)"),
     'from_amount': (None, "Amount to convert (default: 1)"),
     'from_ccy':    (None, "Currency to convert from"),

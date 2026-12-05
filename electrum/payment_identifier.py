@@ -11,15 +11,12 @@ from .contacts import AliasNotFoundException
 from .i18n import _
 from .invoices import Invoice
 from .logging import Logger
-from .util import parse_max_spend, format_satoshis_plain, InvoiceError
+from .util import parse_max_spend, format_satoshis_plain
 from .util import get_asyncio_loop, log_exceptions
 from .transaction import PartialTxOutput
-from .lnurl import decode_lnurl, request_lnurl, callback_lnurl, LNURLError, lightning_address_to_url
 from .asset import generate_transfer_script_from_base
 from .bitcoin import COIN, TOTAL_COIN_SUPPLY_LIMIT_IN_BTC, opcodes, construct_script
-from .lnaddr import lndecode, LnDecodeException, LnInvoiceException
-from .lnutil import IncompatibleOrInsaneFeatures
-from .bip21 import parse_bip21_URI, InvalidBitcoinURI, LIGHTNING_URI_SCHEME, BITCOIN_BIP21_URI_SCHEME
+from .bip21 import parse_bip21_URI, InvalidBitcoinURI, BITCOIN_BIP21_URI_SCHEME
 from . import paymentrequest
 
 if TYPE_CHECKING:
@@ -27,23 +24,8 @@ if TYPE_CHECKING:
     from .transaction import Transaction
 
 
-def maybe_extract_lightning_payment_identifier(data: str) -> Optional[str]:
-    data = data.strip()  # whitespaces
-    data = data.lower()
-    if data.startswith(LIGHTNING_URI_SCHEME + ':ln'):
-        cut_prefix = LIGHTNING_URI_SCHEME + ':'
-        data = data[len(cut_prefix):]
-    if data.startswith('ln'):
-        return data
-    return None
-
-
 def is_uri(data: str) -> bool:
-    data = data.lower()
-    if (data.startswith(LIGHTNING_URI_SCHEME + ":") or
-            data.startswith(BITCOIN_BIP21_URI_SCHEME + ':')):
-        return True
-    return False
+    return data.lower().startswith(BITCOIN_BIP21_URI_SCHEME + ':')
 
 
 RE_ALIAS = r'(.*?)\s*\<([0-9A-Za-z]{1,})\>'
@@ -55,10 +37,8 @@ class PaymentIdentifierState(IntEnum):
     EMPTY           = 0  # Initial state.
     INVALID         = 1  # Unrecognized PI
     AVAILABLE       = 2  # PI contains a payable destination
-                         # payable means there's enough addressing information to submit to one
-                         # of the channels Electrum supports (on-chain, lightning)
+                         # payable means there's enough addressing information to submit on-chain
     NEED_RESOLVE    = 3  # PI contains a recognized destination format, but needs an online resolve step
-    LNURLP_FINALIZE = 4  # PI contains a resolved LNURLp, but needs amount and comment to resolve to a bolt11
     MERCHANT_NOTIFY = 5  # PI contains a valid payment request and on-chain destination. It should notify
                          # the merchant payment processor of the tx after on-chain broadcast,
                          # and supply a refund address (bip70)
@@ -66,7 +46,6 @@ class PaymentIdentifierState(IntEnum):
     ERROR           = 50 # generic error
     NOT_FOUND       = 51 # PI contains a recognized destination format, but resolve step was unsuccesful
     MERCHANT_ERROR  = 52 # PI failed notifying the merchant after broadcasting onchain TX
-    INVALID_AMOUNT  = 53 # Specified amount not accepted
 
 
 class PaymentIdentifierType(IntEnum):
@@ -75,11 +54,8 @@ class PaymentIdentifierType(IntEnum):
     BIP21 = 2
     BIP70 = 3
     MULTILINE = 4
-    BOLT11 = 5
-    LNURLP = 6
     EMAILLIKE = 7
     OPENALIAS = 8
-    LNADDR = 9
     DOMAINLIKE = 10
 
 
@@ -88,8 +64,6 @@ class FieldsForGUI(NamedTuple):
     amount: Optional[int]
     description: Optional[str]
     validated: Optional[bool]
-    comment: Optional[int]
-    amount_range: Optional[Tuple[int, int]]
 
 
 class PaymentIdentifier(Logger):
@@ -99,10 +73,6 @@ class PaymentIdentifier(Logger):
         * paytomany csv
         * openalias
         * bip21 URI
-        * lightning-URI (containing bolt11 or lnurl)
-        * bolt11 invoice
-        * lnurl
-        * lightning address
     """
 
     def __init__(self, wallet: Optional['Abstract_Wallet'], text: str, *, asset=None):
@@ -118,7 +88,6 @@ class PaymentIdentifier(Logger):
         # more than one of those may be set
         self.multiline_outputs = None
         self._is_max = False
-        self.bolt11 = None  # type: Optional[Invoice]
         self.bip21 = None
         self.spk = None
         self.spk_is_address = False
@@ -131,9 +100,6 @@ class PaymentIdentifier(Logger):
         self.bip70_data = None
         self.merchant_ack_status = None
         self.merchant_ack_message = None
-        #
-        self.lnurl = None
-        self.lnurl_data = None
 
         self.default_asset = asset
         self.parse(text)
@@ -153,9 +119,6 @@ class PaymentIdentifier(Logger):
     def need_resolve(self):
         return self._state == PaymentIdentifierState.NEED_RESOLVE
 
-    def need_finalize(self):
-        return self._state == PaymentIdentifierState.LNURLP_FINALIZE
-
     def need_merchant_notify(self):
         return self._state == PaymentIdentifierState.MERCHANT_NOTIFY
 
@@ -165,15 +128,10 @@ class PaymentIdentifier(Logger):
     def is_available(self):
         return self._state in [PaymentIdentifierState.AVAILABLE]
 
-    def is_lightning(self):
-        return bool(self.lnurl) or bool(self.bolt11)
-
     def is_onchain(self):
-        if self._type in [PaymentIdentifierType.SPK, PaymentIdentifierType.MULTILINE, PaymentIdentifierType.BIP70,
-                          PaymentIdentifierType.OPENALIAS, PaymentIdentifierType.BIP21]:
-            return True
-        if self._type in [PaymentIdentifierType.LNURLP, PaymentIdentifierType.BOLT11, PaymentIdentifierType.LNADDR]:
-            return bool(self.bolt11) and bool(self.bolt11.get_address())
+        return self._type in [PaymentIdentifierType.SPK, PaymentIdentifierType.MULTILINE,
+                              PaymentIdentifierType.BIP70, PaymentIdentifierType.OPENALIAS,
+                              PaymentIdentifierType.BIP21]
 
     def is_multiline(self):
         return bool(self.multiline_outputs)
@@ -186,16 +144,6 @@ class PaymentIdentifier(Logger):
             return bool(self.bip21.get('amount'))
         elif self._type == PaymentIdentifierType.BIP70:
             return not self.need_resolve()  # always fixed after resolve?
-        elif self._type == PaymentIdentifierType.BOLT11:
-            return bool(self.bolt11.get_amount_sat())
-        elif self._type in [PaymentIdentifierType.LNURLP, PaymentIdentifierType.LNADDR]:
-            # amount limits known after resolve, might be specific amount or locked to range
-            if self.need_resolve():
-                return False
-            if self.need_finalize():
-                self.logger.debug(f'lnurl f {self.lnurl_data.min_sendable_sat}-{self.lnurl_data.max_sendable_sat}')
-                return not (self.lnurl_data.min_sendable_sat < self.lnurl_data.max_sendable_sat)
-            return True
         elif self._type == PaymentIdentifierType.MULTILINE:
             return True
         else:
@@ -219,26 +167,6 @@ class PaymentIdentifier(Logger):
                 self.set_state(PaymentIdentifierState.INVALID)
             else:
                 self.set_state(PaymentIdentifierState.AVAILABLE)
-        elif invoice_or_lnurl := maybe_extract_lightning_payment_identifier(text):
-            if invoice_or_lnurl.startswith('lnurl'):
-                self._type = PaymentIdentifierType.LNURLP
-                try:
-                    self.lnurl = decode_lnurl(invoice_or_lnurl)
-                    self.set_state(PaymentIdentifierState.NEED_RESOLVE)
-                except Exception as e:
-                    self.error = _("Error parsing LNURL") + f":\n{e}"
-                    self.set_state(PaymentIdentifierState.INVALID)
-                    return
-            else:
-                self._type = PaymentIdentifierType.BOLT11
-                try:
-                    self.bolt11 = Invoice.from_bech32(invoice_or_lnurl)
-                except InvoiceError as e:
-                    self.error = self._get_error_from_invoiceerror(e)
-                    self.set_state(PaymentIdentifierState.INVALID)
-                    self.logger.debug(f'Exception cause {e.args!r}')
-                    return
-                self.set_state(PaymentIdentifierState.AVAILABLE)
         elif text.lower().startswith(BITCOIN_BIP21_URI_SCHEME + ':'):
             try:
                 out = parse_bip21_URI(text)
@@ -253,13 +181,6 @@ class PaymentIdentifier(Logger):
                 self.set_state(PaymentIdentifierState.NEED_RESOLVE)
             else:
                 self._type = PaymentIdentifierType.BIP21
-                # check optional lightning in bip21, set self.bolt11 if valid
-                bolt11 = out.get('lightning')
-                if bolt11:
-                    try:
-                        self.bolt11 = Invoice.from_bech32(bolt11)
-                    except InvoiceError as e:
-                        self.logger.debug(self._get_error_from_invoiceerror(e))
                 self.set_state(PaymentIdentifierState.AVAILABLE)
         elif self.parse_output(text)[0]:
             scriptpubkey, is_address = self.parse_output(text)
@@ -323,20 +244,6 @@ class PaymentIdentifier(Logger):
                     except Exception as e:
                         self.error = str(e)
                         self.set_state(PaymentIdentifierState.NOT_FOUND)
-                elif self.emaillike:
-                    lnurl = lightning_address_to_url(self.emaillike)
-                    try:
-                        data = await request_lnurl(lnurl)
-                        self._type = PaymentIdentifierType.LNADDR
-                        self.lnurl = lnurl
-                        self.lnurl_data = data
-                        self.set_state(PaymentIdentifierState.LNURLP_FINALIZE)
-                    except LNURLError as e:
-                        self.set_state(PaymentIdentifierState.NOT_FOUND)
-                    except Exception as e:
-                        # NOTE: any other exception is swallowed here (e.g. DNS error)
-                        # as the user may be typing and we have an incomplete emaillike
-                        self.set_state(PaymentIdentifierState.NOT_FOUND)
                 else:
                     self.set_state(PaymentIdentifierState.NOT_FOUND)
             elif self.bip70:
@@ -347,75 +254,12 @@ class PaymentIdentifier(Logger):
                 else:
                     self.error = pr.error
                     self.set_state(PaymentIdentifierState.ERROR)
-            elif self.lnurl:
-                data = await request_lnurl(self.lnurl)
-                self.lnurl_data = data
-                self.set_state(PaymentIdentifierState.LNURLP_FINALIZE)
-                self.logger.debug(f'LNURL data: {data!r}')
             else:
                 self.set_state(PaymentIdentifierState.ERROR)
                 return
         except Exception as e:
             self.error = str(e)
             self.logger.error(f"_do_resolve() got error: {e!r}")
-            self.set_state(PaymentIdentifierState.ERROR)
-        finally:
-            if on_finished:
-                on_finished(self)
-
-    def finalize(
-        self,
-        *,
-        amount_sat: int = 0,
-        comment: str = None,
-        on_finished: Callable[['PaymentIdentifier'], None] = None,
-    ):
-        assert self._state == PaymentIdentifierState.LNURLP_FINALIZE
-        coro = self._do_finalize(amount_sat=amount_sat, comment=comment, on_finished=on_finished)
-        asyncio.run_coroutine_threadsafe(coro, get_asyncio_loop())
-
-    @log_exceptions
-    async def _do_finalize(
-        self,
-        *,
-        amount_sat: int = None,
-        comment: str = None,
-        on_finished: Callable[['PaymentIdentifier'], None] = None,
-    ):
-        from .invoices import Invoice
-        try:
-            if not self.lnurl_data:
-                raise Exception("Unexpected missing LNURL data")
-
-            if not (self.lnurl_data.min_sendable_sat <= amount_sat <= self.lnurl_data.max_sendable_sat):
-                self.error = _('Amount must be between {} and {} sat.').format(
-                    self.lnurl_data.min_sendable_sat, self.lnurl_data.max_sendable_sat)
-                self.set_state(PaymentIdentifierState.INVALID_AMOUNT)
-                return
-
-            if self.lnurl_data.comment_allowed == 0:
-                comment = None
-            params = {'amount': amount_sat * 1000}
-            if comment:
-                params['comment'] = comment
-
-            try:
-                invoice_data = await callback_lnurl(self.lnurl_data.callback_url, params=params)
-            except LNURLError as e:
-                self.error = f"LNURL request encountered error: {e}"
-                self.set_state(PaymentIdentifierState.ERROR)
-                return
-
-            bolt11_invoice = invoice_data.get('pr')
-            invoice = Invoice.from_bech32(bolt11_invoice)
-            if invoice.get_amount_sat() != amount_sat:
-                raise Exception("lnurl returned invoice with wrong amount")
-            # this will change what is returned by get_fields_for_GUI
-            self.bolt11 = invoice
-            self.set_state(PaymentIdentifierState.AVAILABLE)
-        except Exception as e:
-            self.error = str(e)
-            self.logger.error(f"_do_finalize() got error: {e!r}")
             self.set_state(PaymentIdentifierState.ERROR)
         finally:
             if on_finished:
@@ -594,23 +438,11 @@ class PaymentIdentifier(Logger):
         assert bitcoin.is_address(address)
         return address
 
-    def _get_error_from_invoiceerror(self, e: 'InvoiceError') -> str:
-        error = _("Error parsing Lightning invoice") + f":\n{e!r}"
-        if e.args and len(e.args):
-            arg = e.args[0]
-            if isinstance(arg, LnInvoiceException):
-                error = _("Error parsing Lightning invoice") + f":\n{e}"
-            elif isinstance(arg, IncompatibleOrInsaneFeatures):
-                error = _("Invoice requires unknown or incompatible Lightning feature") + f":\n{e!r}"
-        return error
-
     def get_fields_for_GUI(self) -> FieldsForGUI:
         recipient = None
         amount = None
         description = None
         validated = None
-        comment = None
-        amount_range = None
 
         if (self.emaillike or self.domainlike) and self.openalias_data:
             key = self.emaillike if self.emaillike else self.domainlike
@@ -622,20 +454,6 @@ class PaymentIdentifier(Logger):
             if not validated:
                 self.warning = _('WARNING: the alias "{}" could not be validated via an additional '
                                  'security check, DNSSEC, and thus may not be correct.').format(key)
-
-        elif self.bolt11:
-            recipient, amount, description = self._get_bolt11_fields()
-
-        elif self.lnurl and self.lnurl_data:
-            domain = urllib.parse.urlparse(self.lnurl).netloc
-            recipient = f"{self.lnurl_data.metadata_plaintext} <{domain}>"
-            description = self.lnurl_data.metadata_plaintext
-            if self.lnurl_data.comment_allowed:
-                comment = self.lnurl_data.comment_allowed
-            if self.lnurl_data.min_sendable_sat:
-                amount = self.lnurl_data.min_sendable_sat
-                if self.lnurl_data.min_sendable_sat != self.lnurl_data.max_sendable_sat:
-                    amount_range = (self.lnurl_data.min_sendable_sat, self.lnurl_data.max_sendable_sat)
 
         elif self.bip70 and self.bip70_data:
             pr = self.bip70_data
@@ -664,19 +482,7 @@ class PaymentIdentifier(Logger):
             #     description = label
 
         return FieldsForGUI(recipient=recipient, amount=amount, description=description,
-                            comment=comment, validated=validated, amount_range=amount_range)
-
-    def _get_bolt11_fields(self):
-        lnaddr = self.bolt11._lnaddr # TODO: improve access to lnaddr
-        pubkey = lnaddr.pubkey.serialize().hex()
-        for k, v in lnaddr.tags:
-            if k == 'd':
-                description = v
-                break
-        else:
-            description = ''
-        amount = lnaddr.get_amount_sat()
-        return pubkey, amount, description
+                            validated=validated)
 
     async def resolve_openalias(self) -> Optional[dict]:
         key = self.emaillike if self.emaillike else self.domainlike
@@ -699,8 +505,6 @@ class PaymentIdentifier(Logger):
     def has_expired(self):
         if self.bip70:
             return self.bip70_data.has_expired()
-        elif self.bolt11:
-            return self.bolt11.has_expired()
         elif self.bip21:
             expires = self.bip21.get('exp') + self.bip21.get('time') if self.bip21.get('exp') else 0
             return bool(expires) and expires < time.time()
@@ -714,22 +518,14 @@ def invoice_from_payment_identifier(
     message: str = None
 ) -> Optional[Invoice]:
     assert pi.state in [PaymentIdentifierState.AVAILABLE, PaymentIdentifierState.MERCHANT_NOTIFY]
-    if pi.is_lightning():
-        invoice = pi.bolt11
-        if not invoice:
-            return
-        if invoice.amount_msat is None:
-            invoice.set_amount_msat(int(amount_sat * 1000))
-        return invoice
-    else:
-        outputs = pi.get_onchain_outputs(amount_sat)
-        message = pi.bip21.get('message') if pi.bip21 else message
-        bip70_data = pi.bip70_data if pi.bip70 else None
-        return wallet.create_invoice(
-            outputs=outputs,
-            message=message,
-            pr=bip70_data,
-            URI=pi.bip21)
+    outputs = pi.get_onchain_outputs(amount_sat)
+    message = pi.bip21.get('message') if pi.bip21 else message
+    bip70_data = pi.bip70_data if pi.bip70 else None
+    return wallet.create_invoice(
+        outputs=outputs,
+        message=message,
+        pr=bip70_data,
+        URI=pi.bip21)
 
 
 # Note: this is only really used for bip70 to handle MECHANT_NOTIFY state from
@@ -763,10 +559,6 @@ def payment_identifier_from_invoice(
     #             pi.bip21 = create_bip21_uri(invoice.outputs[0].address, invoice.get_amount_sat(), invoice.message,
     #                                         extra_query_params=params)
     #             pi.set_state(PaymentIdentifierState.AVAILABLE)
-    #     elif invoice.is_lightning():
-    #         pi._type = PaymentIdentifierType.BOLT11
-    #         pi.bolt11 = invoice
-    #         pi.set_state(PaymentIdentifierState.AVAILABLE)
     #     else:
     #         return None
     #     return pi

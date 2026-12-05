@@ -43,7 +43,6 @@ from .keystore import bip44_derivation
 from .transaction import Transaction, TxOutpoint, tx_from_any, PartialTransaction, PartialTxOutput
 from .logging import Logger
 
-from .lnutil import LOCAL, REMOTE, HTLCOwner, ChannelType
 from . import json_db
 from .json_db import StoredDict, JsonDB, locked, modifier, StoredObject, stored_in, stored_as
 from .plugin import run_hook, plugin_loaders
@@ -54,7 +53,8 @@ from .atomic_swap import AtomicSwap
 
 # seed_version is now used for the version of the wallet file
 
-FINAL_SEED_VERSION = 1
+# 2: Lightning support was removed; its state is stripped on load.
+FINAL_SEED_VERSION = 2
 
 @stored_in('tx_fees', tuple)
 class TxFeesValue(NamedTuple):
@@ -86,7 +86,6 @@ class WalletFileExceptionVersion51(WalletFileException): pass
 # register dicts that require value conversions not handled by constructor
 json_db.register_dict('transactions', lambda x: tx_from_any(x, deserialize=False), None)
 json_db.register_dict('prevouts_by_scripthash', lambda x: set(tuple(k) for k in x), None)
-json_db.register_dict('data_loss_protect_remote_pcp', lambda x: bytes.fromhex(x), None)
 json_db.register_dict('verified_asset_metadata', lambda metadata, tup1, tup2, tup3: (
                 StrictAssetMetadata(**metadata),
                 (TxOutpoint.from_json(tup1[0]), tup1[1]),
@@ -94,14 +93,6 @@ json_db.register_dict('verified_asset_metadata', lambda metadata, tup1, tup2, tu
                 (TxOutpoint.from_json(tup3[0]), tup3[1]) if tup3 else None,
             ), tuple)
 # register dicts that require key conversion
-for key in [
-        'adds', 'locked_in', 'settles', 'fails', 'fee_updates', 'buckets',
-        'unacked_updates', 'unfulfilled_htlcs', 'fail_htlc_reasons', 'onion_keys']:
-    json_db.register_dict_key(key, int)
-for key in ['log']:
-    json_db.register_dict_key(key, lambda x: HTLCOwner(int(x)))
-for key in ['locked_in', 'fails', 'settles']:
-    json_db.register_parent_key(key, lambda x: HTLCOwner(int(x)))
 for key in ('assets_to_watch', 'asset_blacklist', 'broadcasts_to_watch', 'non_deterministic_txo_scriptpubkey'):
     json_db.register_name(key, set, None)
 
@@ -202,10 +193,50 @@ class WalletDB(JsonDB):
             raise Exception("'after_upgrade_tasks' must NOT be called before 'upgrade'")
         
         # Upgrades go here
-        
+        self._convert_version_2()
+
         self.put('seed_version', FINAL_SEED_VERSION)  # just to be sure
 
         self._after_upgrade_tasks()
+
+    def _convert_version_2(self):
+        """Strips the Lightning state left behind by versions that had it.
+
+        Wallet files written before Lightning was removed carry channels, the
+        lightning keys, and a 'lightning_invoice' / 'payment_hash' field on
+        every invoice and request. Invoice and Request no longer accept those
+        fields, so the file would fail to load with them still present.
+        Invoices that were purely Lightning have no outputs to fall back on
+        and are dropped; a request that also had an address keeps its on-chain
+        half.
+
+        A wallet from upstream Electrum has no 'asset' field either, which is
+        mandatory here, so it is filled in as None (meaning AVN).
+        """
+        if not self._is_upgrade_method_needed(1, 1):
+            return
+        for key in (
+                'channels', 'channel_backups', 'imported_channel_backups',
+                'onchain_channel_backups', 'lightning_xprv',
+                'lightning_privkey2', 'lightning_payments',
+                'lightning_preimages', 'submarine_swaps'):
+            self.data.pop(key, None)
+        invoices = self.data.get('invoices')
+        if isinstance(invoices, dict):
+            for inv_id, invoice in list(invoices.items()):
+                if not isinstance(invoice, dict):
+                    continue
+                if invoice.pop('lightning_invoice', None):
+                    del invoices[inv_id]
+                else:
+                    invoice.setdefault('asset', None)
+        requests = self.data.get('payment_requests')
+        if isinstance(requests, dict):
+            for request in requests.values():
+                if isinstance(request, dict):
+                    request.pop('payment_hash', None)
+                    request.setdefault('asset', None)
+        self.data['seed_version'] = 2
 
     def _after_upgrade_tasks(self):
         self._called_after_upgrade_tasks = True

@@ -33,8 +33,7 @@ from PyQt5.QtWidgets import QMenu, QVBoxLayout, QTreeWidget, QTreeWidgetItem, QH
 
 from electrum.i18n import _
 from electrum.util import format_time
-from electrum.invoices import Invoice, PR_UNPAID, PR_PAID, PR_INFLIGHT, PR_FAILED
-from electrum.lnutil import HtlcLog
+from electrum.invoices import Invoice, PR_UNPAID, PR_PAID
 
 from .util import read_QIcon, pr_icons
 from .util import CloseButton, Buttons
@@ -99,10 +98,6 @@ class InvoiceList(MyTreeView):
         status_item = model.item(row, self.Columns.STATUS)
         status = self.wallet.get_invoice_status(invoice)
         status_str = invoice.get_status_str(status)
-        if self.wallet.lnworker:
-            log = self.wallet.lnworker.logs.get(key)
-            if log and status == PR_INFLIGHT:
-                status_str += '... (%d)'%len(log)
         status_item.setText(status_str)
         status_item.setIcon(read_QIcon(pr_icons.get(status)))
 
@@ -113,12 +108,9 @@ class InvoiceList(MyTreeView):
         self.update_headers(self.__class__.headers)
         for idx, item in enumerate(self.wallet.get_unpaid_invoices()):
             key = item.get_id()
-            if item.is_lightning():
-                icon_name = 'lightning.png'
-            else:
-                icon_name = 'bitcoin.png'
-                if item.bip70:
-                    icon_name = 'seal.png'
+            icon_name = 'bitcoin.png'
+            if item.bip70:
+                icon_name = 'seal.png'
             status = self.wallet.get_invoice_status(item)
             amount = item.get_amount_sat()
             amount_str = self.main_window.format_amount(amount, whitespaces=True) if amount else ""
@@ -147,10 +139,7 @@ class InvoiceList(MyTreeView):
 
     def show_invoice(self, key):
         invoice = self.wallet.get_invoice(key)
-        if invoice.is_lightning():
-            self.main_window.show_lightning_invoice(invoice)
-        else:
-            self.main_window.show_onchain_invoice(invoice)
+        self.main_window.show_onchain_invoice(invoice)
 
     def hide_if_empty(self):
         b = self.std_model.rowCount() > 0
@@ -163,7 +152,7 @@ class InvoiceList(MyTreeView):
         if len(items)>1:
             keys = [item.data(ROLE_REQUEST_ID) for item in items]
             invoices = [wallet.get_invoice(key) for key in keys]
-            can_batch_pay = all([not i.is_lightning() and wallet.get_invoice_status(i) == PR_UNPAID for i in invoices])
+            can_batch_pay = all([wallet.get_invoice_status(i) == PR_UNPAID for i in invoices])
             menu = QMenu(self)
             if can_batch_pay:
                 menu.addAction(_("Batch pay invoices") + "...", lambda: self.send_tab.pay_multiple_invoices(invoices))
@@ -189,30 +178,8 @@ class InvoiceList(MyTreeView):
                 menu.addAction(_("Pay") + "...", lambda: self.send_tab.do_pay_invoice(invoice))
             else:
                 menu.addAction(_("Pay") + "...", lambda: self.send_tab.do_edit_invoice(invoice))
-        if status == PR_FAILED:
-            menu.addAction(_("Retry"), lambda: self.send_tab.do_pay_invoice(invoice))
-        if self.wallet.lnworker:
-            log = self.wallet.lnworker.logs.get(key)
-            if log:
-                menu.addAction(_("View log"), lambda: self.show_log(key, log))
         menu.addAction(_("Delete"), lambda: self.delete_invoices([key]))
         menu.exec_(self.viewport().mapToGlobal(position))
-
-    def show_log(self, key, log: Sequence[HtlcLog]):
-        d = WindowModalDialog(self, _("Payment log"))
-        d.setMinimumWidth(600)
-        vbox = QVBoxLayout(d)
-        log_w = QTreeWidget()
-        log_w.setHeaderLabels([_('Hops'), _('Channel ID'), _('Message')])
-        log_w.header().setSectionResizeMode(2, QHeaderView.Stretch)
-        log_w.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        for payment_attempt_log in log:
-            route_str, chan_str, message = payment_attempt_log.formatted_tuple()
-            x = QTreeWidgetItem([route_str, chan_str, message])
-            log_w.addTopLevelItem(x)
-        vbox.addWidget(log_w)
-        vbox.addLayout(Buttons(CloseButton(d)))
-        d.exec_()
 
     def delete_invoices(self, keys):
         for key in keys:

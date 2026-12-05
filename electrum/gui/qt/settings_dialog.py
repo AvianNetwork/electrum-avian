@@ -107,60 +107,6 @@ class SettingsDialog(QDialog, QtEventListener):
                 self.app.update_status_signal.emit()
         nz.valueChanged.connect(on_nz)
 
-        # lightning
-        help_trampoline = messages.MSG_HELP_TRAMPOLINE
-        trampoline_cb = QCheckBox(_("Use trampoline routing"))
-        trampoline_cb.setToolTip(messages.to_rtf(help_trampoline))
-        trampoline_cb.setChecked(not self.config.LIGHTNING_USE_GOSSIP)
-        def on_trampoline_checked(use_trampoline):
-            use_trampoline = bool(use_trampoline)
-            if not use_trampoline:
-                if not window.question('\n'.join([
-                        _("Are you sure you want to disable trampoline?"),
-                        _("Without this option, Electrum will need to sync with the Lightning network on every start."),
-                        _("This may impact the reliability of your payments."),
-                ])):
-                    trampoline_cb.setCheckState(Qt.Checked)
-                    return
-            self.config.LIGHTNING_USE_GOSSIP = not use_trampoline
-            if not use_trampoline:
-                self.network.start_gossip()
-            else:
-                self.network.run_from_another_thread(
-                    self.network.stop_gossip())
-            util.trigger_callback('ln_gossip_sync_progress')
-            # FIXME: update all wallet windows
-            util.trigger_callback('channels_updated', self.wallet)
-        trampoline_cb.stateChanged.connect(on_trampoline_checked)
-
-        help_legacy_add_trampoline = messages.MSG_LEGACY_ADD_TRAMPOLINE
-        legacy_add_trampoline_cb = QCheckBox(_("Add extra trampoline to legacy payments"))
-        legacy_add_trampoline_cb.setToolTip(messages.to_rtf(help_legacy_add_trampoline))
-        legacy_add_trampoline_cb.setChecked(self.config.LIGHTNING_LEGACY_ADD_TRAMPOLINE)
-        def on_legacy_add_trampoline_checked(b):
-            self.config.LIGHTNING_LEGACY_ADD_TRAMPOLINE = bool(b)
-        legacy_add_trampoline_cb.stateChanged.connect(on_legacy_add_trampoline_checked)
-
-        help_remote_wt = ' '.join([
-            _("A watchtower is a daemon that watches your channels and prevents the other party from stealing funds by broadcasting an old state."),
-            _("If you have private a watchtower, enter its URL here."),
-            _("Check our online documentation if you want to configure Electrum as a watchtower."),
-        ])
-        remote_wt_cb = QCheckBox(_("Use a remote watchtower"))
-        remote_wt_cb.setToolTip('<p>'+help_remote_wt+'</p>')
-        remote_wt_cb.setChecked(self.config.WATCHTOWER_CLIENT_ENABLED)
-        def on_remote_wt_checked(x):
-            self.config.WATCHTOWER_CLIENT_ENABLED = bool(x)
-            self.watchtower_url_e.setEnabled(bool(x))
-        remote_wt_cb.stateChanged.connect(on_remote_wt_checked)
-        watchtower_url = self.config.WATCHTOWER_CLIENT_URL
-        self.watchtower_url_e = QLineEdit(watchtower_url)
-        self.watchtower_url_e.setEnabled(self.config.WATCHTOWER_CLIENT_ENABLED)
-        def on_wt_url():
-            url = self.watchtower_url_e.text() or None
-            self.config.WATCHTOWER_CLIENT_URL = url
-        self.watchtower_url_e.editingFinished.connect(on_wt_url)
-
         msg = _('OpenAlias record, used to receive coins and to sign payment requests.') + '\n\n'\
               + _('The following alias providers are available:') + '\n'\
               + '\n'.join(['https://cryptoname.co/', 'http://xmr.link']) + '\n\n'\
@@ -170,16 +116,6 @@ class SettingsDialog(QDialog, QtEventListener):
         self.alias_e = QLineEdit(alias)
         self.set_alias_color()
         self.alias_e.editingFinished.connect(self.on_alias_edit)
-
-        msat_cb = QCheckBox(_("Show Lightning amounts with msat precision"))
-        msat_cb.setChecked(self.config.BTC_AMOUNTS_PREC_POST_SAT > 0)
-        def on_msat_checked(v):
-            prec = 3 if v == Qt.Checked else 0
-            if self.config.amt_precision_post_satoshi != prec:
-                self.config.amt_precision_post_satoshi = prec
-                self.config.BTC_AMOUNTS_PREC_POST_SAT = prec
-                self.app.refresh_tabs_signal.emit()
-        msat_cb.stateChanged.connect(on_msat_checked)
 
         # units
         units = base_units_list()
@@ -470,12 +406,7 @@ class SettingsDialog(QDialog, QtEventListener):
         units_widgets = []
         #units_widgets.append((unit_label, unit_combo))
         units_widgets.append((nz_label, nz))
-        #units_widgets.append((msat_cb, None))
         units_widgets.append((thousandsep_cb, None))
-        lightning_widgets = []
-        lightning_widgets.append((trampoline_cb, None))
-        lightning_widgets.append((legacy_add_trampoline_cb, None))
-        lightning_widgets.append((remote_wt_cb, self.watchtower_url_e))
         fiat_widgets = []
         fiat_widgets.append((QLabel(_('Fiat currency')), ccy_combo))
         fiat_widgets.append((QLabel(_('Source')), ex_combo))
@@ -500,7 +431,6 @@ class SettingsDialog(QDialog, QtEventListener):
             (gui_widgets, _('Appearance')),
             (units_widgets, _('Units')),
             (fiat_widgets, _('Fiat')),
-            #(lightning_widgets, _('Lightning')),
             (misc_widgets, _('Misc')),
             (asset_widgets, _('Asset')),
             (ipfs_widgets, _('IPFS')),

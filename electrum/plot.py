@@ -23,8 +23,7 @@ def plot_history(history):
     hist_in = defaultdict(int)
     hist_out = defaultdict(int)
     for item in history:
-        is_lightning = item.get("lightning", False)
-        if not is_lightning and not item['confirmations']:
+        if not item['confirmations']:
             continue
         if item['timestamp'] is None:
             continue

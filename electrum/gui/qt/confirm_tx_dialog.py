@@ -39,7 +39,6 @@ from electrum.plugin import run_hook
 from electrum.transaction import Transaction, PartialTransaction
 from electrum.wallet import InternalAddressCorruption
 from electrum.simple_config import SimpleConfig
-from electrum.bitcoin import DummyAddress
 from electrum.asset import get_asset_info_from_script
 
 from .util import (WindowModalDialog, ColorScheme, HelpLabel, Buttons, CancelButton,
@@ -79,7 +78,6 @@ class TxEditor(WindowModalDialog):
         self.not_enough_funds = False
         self.no_dynfee_estimates = False
         self.needs_update = False
-        # preview is disabled for lightning channel funding
         self.allow_preview = allow_preview
         self.is_preview = False
         self.allow_edit_locktime = allow_edit_locktime
@@ -408,12 +406,6 @@ class TxEditor(WindowModalDialog):
             self.toggle_locktime,
             _('Edit Locktime'), '', enabled=self.allow_edit_locktime)
         self.pref_menu.addSeparator()
-        # No lightning on avian
-        #add_pref_action(
-        #    self.config.WALLET_SEND_CHANGE_TO_LIGHTNING,
-        #    self.toggle_send_change_to_lightning,
-        #    _('Send change to Lightning'),
-        #    _('If possible, send the change of this transaction to your channels, with a submarine swap'))
         add_pref_action(
             self.wallet.use_change,
             self.toggle_use_change,
@@ -488,11 +480,6 @@ class TxEditor(WindowModalDialog):
     def toggle_batch_rbf(self):
         b = not self.config.WALLET_BATCH_RBF
         self.config.WALLET_BATCH_RBF = b
-        self.trigger_update()
-
-    def toggle_send_change_to_lightning(self):
-        b = not self.config.WALLET_SEND_CHANGE_TO_LIGHTNING
-        self.config.WALLET_SEND_CHANGE_TO_LIGHTNING = b
         self.trigger_update()
 
     def toggle_confirmed_only(self):
@@ -596,8 +583,6 @@ class TxEditor(WindowModalDialog):
                 self.error = long_warning
             else:
                 messages.append(long_warning)
-        if self.tx.has_dummy_output(DummyAddress.SWAP):
-            messages.append(_('This transaction will send funds to a submarine swap.'))
         # warn if spending unconf
         if any((txin.block_height is not None and txin.block_height<=0) for txin in self.tx.inputs()):
             messages.append(_('This transaction will spend unconfirmed coins.'))
@@ -653,7 +638,7 @@ class ConfirmTxDialog(TxEditor):
             window=window,
             make_tx=make_tx,
             output_value=output_value,
-            title=_("New Transaction"), # todo: adapt title for channel funding tx, swaps
+            title=_("New Transaction"),
             allow_preview=allow_preview,
             allow_edit_locktime=allow_edit_locktime)
 

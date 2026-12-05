@@ -50,7 +50,7 @@ from .util import (log_exceptions, ignore_exceptions, OldTaskGroup,
                    is_hash256_str, is_non_negative_integer, MyEncoder, NetworkRetryManager,
                    nullcontext, error_text_str_to_safe_str, ipfs_explorer_URL)
 
-from .bitcoin import COIN, DummyAddress, DummyAddressUsedInTxException
+from .bitcoin import COIN
 from . import constants
 from . import blockchain
 from . import bitcoin
@@ -67,10 +67,6 @@ from .logging import get_logger, Logger
 if TYPE_CHECKING:
     from collections.abc import Coroutine
 
-    from .channel_db import ChannelDB
-    from .lnrouter import LNPathFinder
-    from .lnworker import LNGossip
-    from .lnwatcher import WatchTower
     from .daemon import Daemon
     from .simple_config import SimpleConfig
 
@@ -284,10 +280,6 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
     default_server: ServerAddr
     _recent_servers: List[ServerAddr]
 
-    channel_db: Optional['ChannelDB'] = None
-    lngossip: Optional['LNGossip'] = None
-    local_watchtower: Optional['WatchTower'] = None
-    path_finder: Optional['LNPathFinder'] = None
 
     def __init__(self, config: 'SimpleConfig', *, daemon: 'Daemon' = None):
         global _INSTANCE
@@ -358,41 +350,10 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
         self._has_ever_managed_to_connect_to_server = False
         self._was_started = False
 
-        # lightning network
-        if self.config.WATCHTOWER_SERVER_ENABLED:
-            from . import lnwatcher
-            self.local_watchtower = lnwatcher.WatchTower(self)
-            asyncio.ensure_future(self.local_watchtower.start_watching())
-
     def has_internet_connection(self) -> bool:
         """Our guess whether the device has Internet-connectivity."""
         return self._has_ever_managed_to_connect_to_server
 
-    def has_channel_db(self):
-        return self.channel_db is not None
-
-    def start_gossip(self):
-        from . import lnrouter
-        from . import channel_db
-        from . import lnworker
-        if not self.config.LIGHTNING_USE_GOSSIP:
-            return
-        if self.lngossip is None:
-            self.channel_db = channel_db.ChannelDB(self)
-            self.path_finder = lnrouter.LNPathFinder(self.channel_db)
-            self.channel_db.load_data()
-            self.lngossip = lnworker.LNGossip()
-            self.lngossip.start_network(self)
-
-    async def stop_gossip(self, *, full_shutdown: bool = False):
-        if self.lngossip:
-            await self.lngossip.stop()
-            self.lngossip = None
-            self.channel_db.stop()
-            if full_shutdown:
-                await self.channel_db.stopped_event.wait()
-            self.channel_db = None
-            self.path_finder = None
 
     @classmethod
     def run_from_another_thread(cls, coro: 'Coroutine[Any, Any, T]', *, timeout=None) -> T:
@@ -946,8 +907,6 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
             raise RequestTimedOut()
         if timeout is None:
             timeout = self.get_network_timeout_seconds(NetworkTimeout.Urgent)
-        if any(DummyAddress.is_dummy_address(txout.address) for txout in tx.outputs()):
-            raise DummyAddressUsedInTxException("tried to broadcast tx with dummy address!")
         try:
             out = await self.interface.session.send_request('blockchain.transaction.broadcast', [tx.serialize()], timeout=timeout)
             # note: both 'out' and exception messages are untrusted input from the server
@@ -1402,8 +1361,6 @@ class Network(Logger, NetworkRetryManager[ServerAddr]):
         async with (nullcontext() if full_shutdown else ignore_after(1)):
             async with OldTaskGroup() as group:
                 await group.spawn(self.taskgroup.cancel_remaining())
-                if full_shutdown:
-                    await group.spawn(self.stop_gossip(full_shutdown=full_shutdown))
         self.taskgroup = None
         self.interface = None
         self.interfaces = {}

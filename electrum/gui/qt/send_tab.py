@@ -17,7 +17,7 @@ from electrum.logging import Logger
 
 from electrum import constants
 from electrum.asset import DEFAULT_ASSET_AMOUNT_MAX, parse_verifier_string
-from electrum.bitcoin import COIN, b58_address_to_hash160, DummyAddress
+from electrum.bitcoin import COIN, b58_address_to_hash160
 from electrum.plugin import run_hook
 from electrum.util import NotEnoughFunds, NoDynamicFeeEstimates, parse_max_spend
 from electrum.invoices import PR_PAID, Invoice, PR_BROADCASTING, PR_BROADCAST
@@ -43,7 +43,6 @@ if TYPE_CHECKING:
 class SendTab(QWidget, MessageBoxMixin, Logger):
 
     resolve_done_signal = pyqtSignal(object)
-    finalize_done_signal = pyqtSignal(object)
     notify_merchant_done_signal = pyqtSignal(object)
 
     def __init__(self, window: 'ElectrumWindow'):
@@ -93,7 +92,6 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
                + _("You may enter a Bitcoin address, a label from your list of contacts "
                    "(a list of completions will be proposed), "
                    "or an alias (email-like address that forwards to a Bitcoin address)") + ". "
-               + _("Lightning invoices are also supported.") + "\n\n"
                + _("You can also pay to many outputs in a single transaction, "
                    "specifying one output per line.") + "\n" + _("Format: address, amount") + "\n"
                + _("To set the amount to 'max', use the '!' special character.") + "\n"
@@ -115,14 +113,6 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
         grid.addWidget(description_label, 1, 0)
         self.message_e = SizedFreezableLineEdit(width=600)
         grid.addWidget(self.message_e, 1, 1, 1, 4)
-
-        msg = _('Comment for recipient')
-        self.comment_label = HelpLabel(_('Comment'), msg)
-        grid.addWidget(self.comment_label, 2, 0)
-        self.comment_e = SizedFreezableLineEdit(width=600)
-        grid.addWidget(self.comment_e, 2, 1, 1, 4)
-        self.comment_label.hide()
-        self.comment_e.hide()
 
         msg = (_('The amount to be received by the recipient.') + ' '
                + _('Fees are paid by the sender.') + '\n\n'
@@ -219,7 +209,6 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
         run_hook('create_send_tab', grid)
 
         self.resolve_done_signal.connect(self.on_resolve_done)
-        self.finalize_done_signal.connect(self.on_finalize_done)
         self.notify_merchant_done_signal.connect(self.on_notify_merchant_done)
         self.payto_e.paymentIdentifierChanged.connect(self._handle_payment_identifier)
 
@@ -346,7 +335,7 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
             msg += "\n" + _("Some coins are frozen: {} (can be unfrozen in the Addresses or in the Coins tab)").format(frozen_bal)
         QToolTip.showText(self.max_button.mapToGlobal(QPoint(0, 0)), msg)
 
-    # TODO: instead of passing outputs, use an invoice instead (like pay_lightning_invoice)
+    # TODO: instead of passing outputs, use an invoice instead
     # so we have more context (we cannot rely on send_tab field contents or payment identifier
     # as this method is called from other places as well).
     def pay_onchain_dialog(
@@ -398,14 +387,6 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
             return
         is_preview = conf_dlg.is_preview
 
-        if tx.has_dummy_output(DummyAddress.SWAP):
-            sm = self.wallet.lnworker.swap_manager
-            coro = sm.request_swap_for_tx(tx)
-            swap, invoice, tx = self.network.run_from_another_thread(coro)
-            assert not tx.has_dummy_output(DummyAddress.SWAP)
-            tx.swap_invoice = invoice
-            tx.swap_payment_hash = swap.payment_hash
-
         if is_preview:
             self.window.show_transaction(tx, external_keypairs=external_keypairs, payment_identifier=payment_identifier)
             return
@@ -423,9 +404,7 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
         self.lock_fields(lock_recipient=False, lock_amount=False, lock_max=True, lock_description=False, lock_asset=False)
         self.max_button.setChecked(False)
         self.payto_e.do_clear()
-        for w in [self.comment_e, self.comment_label]:
-            w.setVisible(False)
-        for w in [self.message_e, self.amount_e, self.fiat_send_e, self.comment_e]:
+        for w in [self.message_e, self.amount_e, self.fiat_send_e]:
             w.setText('')
             w.setToolTip('')
         for w in [self.save_button, self.send_button]:
@@ -505,9 +484,8 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
             if not valid_asset:
                 return
         
-        lock_recipient = pi.type in [PaymentIdentifierType.LNURLP, PaymentIdentifierType.LNADDR,
-                                     PaymentIdentifierType.OPENALIAS, PaymentIdentifierType.BIP70,
-                                     PaymentIdentifierType.BIP21, PaymentIdentifierType.BOLT11] and not pi.need_resolve()
+        lock_recipient = pi.type in [PaymentIdentifierType.OPENALIAS, PaymentIdentifierType.BIP70,
+                                     PaymentIdentifierType.BIP21] and not pi.need_resolve()
         lock_amount = pi.is_amount_locked()
         lock_max = lock_amount or pi.type not in [PaymentIdentifierType.SPK, PaymentIdentifierType.BIP21]
 
@@ -525,31 +503,19 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
                 self.lock_fields(lock_description=True)
             if fields.amount:
                 self.amount_e.setAmount(fields.amount)
-            for w in [self.comment_e, self.comment_label]:
-                w.setVisible(bool(fields.comment))
-            if fields.comment:
-                self.comment_e.setToolTip(_('Max comment length: %d characters') % fields.comment)
             self.set_field_validated(self.payto_e, validated=fields.validated)
-
-            # LNURLp amount range
-            if fields.amount_range:
-                amin, amax = fields.amount_range
-                self.amount_e.setToolTip(_('Amount must be between %d and %d sat.') % (amin, amax))
-            else:
-                self.amount_e.setToolTip('')
 
         # resolve '!' in amount editor if it was set before PI
         if not lock_max and self.amount_e.text() == '!':
             self.spend_max()
 
-        pi_unusable = pi.is_error() or (not self.wallet.has_lightning() and not pi.is_onchain())
+        pi_unusable = pi.is_error() or not pi.is_onchain()
         is_spk_script = pi.type == PaymentIdentifierType.SPK and not pi.spk_is_address
 
         amount_valid = is_spk_script or bool(self.amount_e.get_amount())
 
         self.send_button.setEnabled(not pi_unusable and amount_valid and not pi.has_expired())
-        self.save_button.setEnabled(not pi_unusable and not is_spk_script and \
-                                    pi.type not in [PaymentIdentifierType.LNURLP, PaymentIdentifierType.LNADDR])
+        self.save_button.setEnabled(not pi_unusable and not is_spk_script)
 
     def _handle_payment_identifier(self):
         self.update_fields()
@@ -587,15 +553,10 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
             self.show_error('error getting invoice' + self.payto_e.payment_identifier.error)
             return
 
-        if not self.wallet.has_lightning() and not invoice.can_be_paid_onchain():
-            self.show_error(_('Lightning is disabled'))
         if self.wallet.get_invoice_status(invoice) == PR_PAID:
-            # fixme: this is only for bip70 and lightning
+            # fixme: this is only for bip70
             self.show_error(_('Invoice already paid'))
             return
-        #if not invoice.is_lightning():
-        #    if self.check_onchain_outputs_and_show_errors(outputs):
-        #        return
         return invoice
 
     def do_save_invoice(self):
@@ -616,24 +577,7 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
         # must not be None
         return self.amount_e.get_amount() or 0
 
-    def on_finalize_done(self, pi: PaymentIdentifier):
-        self.showSpinner(False)
-        self.update_fields()
-        if pi.error:
-            self.show_error(pi.error)
-            return
-        invoice = pi.bolt11
-        self.pending_invoice = invoice
-        self.logger.debug(f'after finalize invoice: {invoice!r}')
-        self.do_pay_invoice(invoice)
-
     def do_pay_or_get_invoice(self):
-        pi = self.payto_e.payment_identifier
-        if pi.need_finalize():
-            self.prepare_for_send_tab_network_lookup()
-            pi.finalize(amount_sat=self.get_amount(), comment=self.comment_e.text(),
-                        on_finished=self.finalize_done_signal.emit)
-            return
         self.pending_invoice = self.read_invoice()
         if not self.pending_invoice:
             return
@@ -647,7 +591,7 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
 
     def do_edit_invoice(self, invoice: 'Invoice'):  # FIXME broken
         assert not bool(invoice.get_amount_sat())
-        text = invoice.lightning_invoice if invoice.is_lightning() else invoice.get_address()
+        text = invoice.get_address()
         self.set_payment_identifier(text)
         self.amount_e.setFocus()
         # disable save button, because it would create a new invoice
@@ -737,10 +681,7 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
                 self.show_error(_('{} is not qualified to receive restricted asset {}').format(address, asset))
                 return
         
-        if invoice.is_lightning():
-            self.pay_lightning_invoice(invoice)
-        else:
-            self.pay_onchain_dialog(invoice.outputs, invoice=invoice)
+        self.pay_onchain_dialog(invoice.outputs, invoice=invoice)
 
     def read_amount(self) -> Union[str, int]:
         amount = '!' if self.max_button.isChecked() else self.get_amount()
@@ -796,96 +737,10 @@ class SendTab(QWidget, MessageBoxMixin, Logger):
 
         return False  # no errors
 
-    def pay_lightning_invoice(self, invoice: Invoice):
-        amount_sat = invoice.get_amount_sat()
-        if amount_sat is None:
-            raise Exception("missing amount for LN invoice")
-        # note: lnworker might be None if LN is disabled,
-        #       in which case we should still offer the user to pay onchain.
-        lnworker = self.wallet.lnworker
-        if lnworker is None or not lnworker.can_pay_invoice(invoice):
-            coins = self.window.get_coins(nonlocal_only=True)
-            can_pay_onchain = invoice.can_be_paid_onchain() and self.wallet.can_pay_onchain(invoice.get_outputs(), coins=coins)
-            can_pay_with_new_channel = False
-            can_pay_with_swap = False
-            can_rebalance = False
-            if lnworker:
-                can_pay_with_new_channel = lnworker.suggest_funding_amount(amount_sat, coins=coins)
-                can_pay_with_swap = lnworker.suggest_swap_to_send(amount_sat, coins=coins)
-                rebalance_suggestion = lnworker.suggest_rebalance_to_send(amount_sat)
-                can_rebalance = bool(rebalance_suggestion) and self.window.num_tasks() == 0
-            choices = {}
-            if can_rebalance:
-                msg = ''.join([
-                    _('Rebalance existing channels'), '\n',
-                    _('Move funds between your channels in order to increase your sending capacity.')
-                ])
-                choices[0] = msg
-            if can_pay_with_new_channel:
-                msg = ''.join([
-                    _('Open a new channel'), '\n',
-                    _('You will be able to pay once the channel is open.')
-                ])
-                choices[1] = msg
-            if can_pay_with_swap:
-                msg = ''.join([
-                    _('Swap onchain funds for lightning funds'), '\n',
-                    _('You will be able to pay once the swap is confirmed.')
-                ])
-                choices[2] = msg
-            if can_pay_onchain:
-                msg = ''.join([
-                    _('Pay onchain'), '\n',
-                    _('Funds will be sent to the invoice fallback address.')
-                ])
-                choices[3] = msg
-            msg = _('You cannot pay that invoice using Lightning.')
-            if lnworker and lnworker.channels:
-                num_sats_can_send = int(lnworker.num_sats_can_send())
-                msg += '\n' + _('Your channels can send {}.').format(self.format_amount(num_sats_can_send) + ' ' + self.base_unit())
-            if not choices:
-                self.window.show_error(msg)
-                return
-            r = self.window.query_choice(msg, choices)
-            if r is not None:
-                self.save_pending_invoice()
-                if r == 0:
-                    chan1, chan2, delta = rebalance_suggestion
-                    self.window.rebalance_dialog(chan1, chan2, amount_sat=delta)
-                elif r == 1:
-                    amount_sat, min_amount_sat = can_pay_with_new_channel
-                    self.window.new_channel_dialog(amount_sat=amount_sat, min_amount_sat=min_amount_sat)
-                elif r == 2:
-                    chan, swap_recv_amount_sat = can_pay_with_swap
-                    self.window.run_swap_dialog(is_reverse=False, recv_amount_sat=swap_recv_amount_sat, channels=[chan])
-                elif r == 3:
-                    self.pay_onchain_dialog(invoice.get_outputs(), nonlocal_only=True)
-            return
-
-        assert lnworker is not None
-        # FIXME this is currently lying to user as we truncate to satoshis
-        amount_msat = invoice.get_amount_msat()
-        msg = _("Pay lightning invoice?") + '\n\n' + _("This will send {}?").format(self.format_amount_and_units(Decimal(amount_msat)/1000))
-        if not self.question(msg):
-            return
-        self.save_pending_invoice()
-        coro = lnworker.pay_invoice(invoice.lightning_invoice, amount_msat=amount_msat)
-        self.window.run_coroutine_from_thread(coro, _('Sending payment'))
-
     def broadcast_transaction(self, tx: Transaction, *, payment_identifier: PaymentIdentifier = None):
         # note: payment_identifier is explicitly passed as self.payto_e.payment_identifier might
         #       already be cleared or otherwise have changed.
         
-        if hasattr(tx, 'swap_payment_hash'):
-            sm = self.wallet.lnworker.swap_manager
-            swap = sm.get_swap(tx.swap_payment_hash)
-            coro = sm.wait_for_htlcs_and_broadcast(swap, tx.swap_invoice, tx)
-            self.window.run_coroutine_dialog(
-                coro, _('Awaiting swap payment...'),
-                on_result=self.window.on_swap_result,
-                on_cancelled=lambda: sm.cancel_normal_swap(swap))
-            return
-
         def broadcast_thread():
             # non-GUI thread
             if payment_identifier and payment_identifier.has_expired():

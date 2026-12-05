@@ -83,11 +83,8 @@ class AbstractNet:
     ADDRTYPE_P2PKH: int
     ADDRTYPE_P2SH: int
     SEGWIT_HRP: str
-    BOLT11_HRP: str
     GENESIS: str
-    BLOCK_HEIGHT_FIRST_LIGHTNING_CHANNELS: int = 0
     BIP44_COIN_TYPE: int
-    LN_REALM_BYTE: int
 
     @classmethod
     def max_checkpoint(cls) -> int:
@@ -107,7 +104,6 @@ class AvianMainnet(AbstractNet):
     ADDRTYPE_P2SH = 122
     COINBASE_MATURITY = 100
     SEGWIT_HRP = "avn"  # chainparams.cpp bech32_hrp
-    BOLT11_HRP = SEGWIT_HRP
     GENESIS = "000000cdb10fc01df7fba251f2168ef7cd7854b571049db4902c315694461dd0"
     DEFAULT_PORTS = {'t': '50001', 's': '50002'}
     DEFAULT_SERVERS = read_json('servers.json', {})

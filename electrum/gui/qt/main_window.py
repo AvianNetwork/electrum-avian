@@ -52,9 +52,9 @@ from PyQt5.QtWidgets import (QMessageBox, QSystemTrayIcon, QTabWidget,
 import electrum
 from electrum.gui import messages
 from electrum import (keystore, ecc, constants, util, bitcoin, commands,
-                      paymentrequest, lnutil)
+                      paymentrequest)
 from electrum.asset import get_error_for_asset_typed, AssetType, parse_verifier_string, get_error_for_asset_name
-from electrum.bitcoin import COIN, is_address, is_b58_address, b58_address_to_hash160, DummyAddress
+from electrum.bitcoin import COIN, is_address, is_b58_address, b58_address_to_hash160
 from electrum.plugin import run_hook, BasePlugin
 from electrum.i18n import _
 from electrum.util import (format_time, UserCancelled, profiler, bfh, InvalidPassword, NotEnoughFunds, NoQualifiedAddress,
@@ -73,9 +73,6 @@ from electrum.network import Network, UntrustedServerReturnedError, NetworkExcep
 from electrum.exchange_rate import FxThread
 from electrum.simple_config import SimpleConfig
 from electrum.logging import Logger
-from electrum.lnutil import extract_nodeid, ConnStringFormatError
-from electrum.lnaddr import lndecode
-from electrum.submarine_swaps import SwapServerError
 
 from .exception_window import Exception_Hook
 from .amountedit import BTCAmountEdit
@@ -96,12 +93,10 @@ from .util import QtEventListener, qt_event_listener, event_listener
 from .installwizard import WIF_HELP_TEXT
 from .history_list import HistoryList, HistoryModel
 from .update_checker import UpdateCheck, UpdateCheckThread
-from .channels_list import ChannelsList
 from .confirm_tx_dialog import ConfirmTxDialog
 from .rbf_dialog import BumpFeeDialog, DSCancelDialog
 from .qrreader import scan_qrcode
-from .swap_dialog import SwapDialog, InvalidSwapParameters
-from .balance_dialog import BalanceToolButton, COLOR_FROZEN, COLOR_UNMATURED, COLOR_UNCONFIRMED, COLOR_CONFIRMED, COLOR_LIGHTNING, COLOR_FROZEN_LIGHTNING
+from .balance_dialog import BalanceToolButton, COLOR_FROZEN, COLOR_UNMATURED, COLOR_UNCONFIRMED, COLOR_CONFIRMED
 
 if TYPE_CHECKING:
     from electrum.simple_config import ConfigVarWithConfig
@@ -179,8 +174,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.gui_thread = gui_object.gui_thread
         assert wallet, "no wallet"
         self.wallet = wallet
-        if wallet.has_lightning() and not self.config.cv.GUI_QT_SHOW_TAB_CHANNELS.is_set():
-            self.config.GUI_QT_SHOW_TAB_CHANNELS = True  # override default, but still allow disabling tab manually
 
         Exception_Hook.maybe_setup(config=self.config, wallet=self.wallet)
 
@@ -223,7 +216,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.contacts_tab = self.create_contacts_tab()
         self.broadcast_view_tab = self.create_view_broadcasts_tab()
         self.atomic_swap_tab = self.create_atomic_swap_tab()
-        #self.channels_tab = self.create_channels_tab()
         tabs.setObjectName("main_window_nav_bar")
         tabs.addTab(self.create_history_tab(), read_QIcon("tab_history.png"), _('History'))
         tabs.addTab(self.send_tab, read_QIcon("tab_send.png"), _('Send'))
@@ -240,7 +232,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         add_optional_tab(tabs, self.broadcast_view_tab, read_QIcon("broadcast_recv.png"), _("&Broadcasts"))
         add_optional_tab(tabs, self.atomic_swap_tab, read_QIcon("atomicswap.png"), _("A&tomic Swaps"))
         add_optional_tab(tabs, self.addresses_tab, read_QIcon("tab_addresses.png"), _("A&ddresses"))
-        #add_optional_tab(tabs, self.channels_tab, read_QIcon("lightning.png"), _("Channels"))
         add_optional_tab(tabs, self.utxo_tab, read_QIcon("tab_coins.png"), _("Co&ins"))
         add_optional_tab(tabs, self.contacts_tab, read_QIcon("tab_contacts.png"), _("Con&tacts"))
         add_optional_tab(tabs, self.console_tab, read_QIcon("tab_console.png"), _("Con&sole"))
@@ -525,10 +516,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.history_model.on_fee_histogram()
 
     @qt_event_listener
-    def on_event_ln_gossip_sync_progress(self, *args):
-        self.update_lightning_icon()
-
-    @qt_event_listener
     def on_event_cert_mismatch(self, *args):
         self.show_cert_mismatch_error()
 
@@ -540,8 +527,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
     @profiler
     def load_wallet(self, wallet: Abstract_Wallet):
         self.update_recently_visited(wallet.storage.path)
-        if wallet.has_lightning():
-            util.trigger_callback('channels_updated', wallet)
         self.need_update.set()
         # Once GUI has been initialized check if we want to announce something since the callback has been called before the GUI was initialized
         # update menus
@@ -680,12 +665,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         backup_dir = self.config.WALLET_BACKUP_DIRECTORY
         backup_dir_label = HelpLabel(_('Backup directory') + ':', backup_help)
         msg = _('Please select a backup directory')
-        if self.wallet.has_lightning() and self.wallet.lnworker.channels:
-            msg += '\n\n' + ' '.join([
-                _("Note that lightning channels will be converted to channel backups."),
-                _("You cannot use channel backups to perform lightning payments."),
-                _("Channel backups can only be used to request your channels to be closed.")
-            ])
         self.backup_dir_e = QPushButton(backup_dir)
         self.backup_dir_e.clicked.connect(self.select_backup_dir)
         grid.addWidget(backup_dir_label, 1, 0)
@@ -789,7 +768,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         add_toggle_action(view_menu, self.atomic_swap_tab)
         add_toggle_action(view_menu, self.addresses_tab)
         add_toggle_action(view_menu, self.utxo_tab)
-        #add_toggle_action(view_menu, self.channels_tab)
         add_toggle_action(view_menu, self.contacts_tab)
         add_toggle_action(view_menu, self.console_tab)
 
@@ -1042,16 +1020,14 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
                 icon = read_QIcon("status_lagging%s.png"%fork_str)
             else:
                 network_text = _("Connected")
-                confirmed, unconfirmed, unmatured, frozen, lightning, f_lightning = self.wallet.get_balances_for_piechart()
+                confirmed, unconfirmed, unmatured, frozen = self.wallet.get_balances_for_piechart()
                 self.balance_label.update_list([
                     (_('Frozen'), COLOR_FROZEN, frozen),
                     (_('Unmatured'), COLOR_UNMATURED, unmatured),
                     (_('Unconfirmed'), COLOR_UNCONFIRMED, unconfirmed),
                     (_('On-chain'), COLOR_CONFIRMED, confirmed),
-                    (_('Lightning'), COLOR_LIGHTNING, lightning),
-                    (_('Lightning frozen'), COLOR_FROZEN_LIGHTNING, f_lightning),
                 ])
-                balance = confirmed + unconfirmed + unmatured + frozen + lightning + f_lightning
+                balance = confirmed + unconfirmed + unmatured + frozen
                 assets = len(set(key for key, value in self.wallet.get_balance(asset_aware=True).items() if key and sum(value) > 0))
                 balance_text =  _("Balance") + ": %s "%(self.format_amount_and_units(balance) + ' ' + _('({} Assets)'.format(assets)))
                 # append fiat balance and price
@@ -1090,8 +1066,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.tasks_label.setVisible(num_tasks > 0)
 
     def num_tasks(self):
-        # For the moment, all the coroutines in this set are outgoing LN payments,
-        # so we can use this to disable buttons for rebalance/swap suggestions
         return len(self._coroutines_scheduled)
 
     def update_wallet(self):
@@ -1124,13 +1098,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.address_list.refresh_all()
         self.utxo_list.refresh_all()
         self.contact_list.refresh_all()
-        #self.channels_list.update_rows.emit(self.wallet)
-
-    def create_channels_tab(self):
-        self.channels_list = ChannelsList(self)
-        tab = self.create_list_tab(self.channels_list)
-        tab.is_shown_cv = self.config.cv.GUI_QT_SHOW_TAB_CHANNELS
-        return tab
 
     def create_history_tab(self):
         self.history_model = HistoryModel(self)
@@ -1151,10 +1118,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         d = utxo_dialog.UTXODialog(self, utxo)
         d.exec_()
 
-    def show_channel_details(self, chan):
-        from .channel_details import ChannelDetailsDialog
-        ChannelDetailsDialog(self, chan).show()
-
     def show_transaction(
         self,
         tx: Transaction,
@@ -1163,11 +1126,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         payment_identifier: PaymentIdentifier = None,
     ):
         show_transaction(tx, parent=self, external_keypairs=external_keypairs, payment_identifier=payment_identifier)
-
-    def show_lightning_transaction(self, tx_item):
-        from .lightning_tx_dialog import LightningTxDialog
-        d = LightningTxDialog(self, tx_item)
-        d.show()
 
     def create_receive_tab(self):
         from .receive_tab import ReceiveTab
@@ -1245,55 +1203,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
     def protect(self, func, args, password):
         return func(*args, password)
 
-    def run_swap_dialog(self, is_reverse=None, recv_amount_sat=None, channels=None):
-        if not self.network:
-            self.show_error(_("You are offline."))
-            return
-        if not self.wallet.lnworker:
-            self.show_error(_('Lightning is disabled'))
-            return
-        if not self.wallet.lnworker.num_sats_can_send() and not self.wallet.lnworker.num_sats_can_receive():
-            self.show_error(_("You do not have liquidity in your active channels."))
-            return
-        def get_pairs_thread():
-            self.network.run_from_another_thread(self.wallet.lnworker.swap_manager.get_pairs())
-        try:
-            BlockingWaitingDialog(self, _('Please wait...'), get_pairs_thread)
-        except SwapServerError as e:
-            self.show_error(str(e))
-            return
-        d = SwapDialog(self, is_reverse=is_reverse, recv_amount_sat=recv_amount_sat, channels=channels)
-        try:
-            return d.run()
-        except InvalidSwapParameters as e:
-            self.show_error(str(e))
-            return
-
-    @qt_event_listener
-    def on_event_request_status(self, wallet, key, status):
-        if wallet != self.wallet:
-            return
-        req = self.wallet.get_request(key)
-        if req is None:
-            return
-        if status == PR_PAID:
-            # FIXME notification should only be shown if request was not PAID before
-            msg = _('Payment received:')
-            amount = req.get_amount_sat()
-            asset = req.get_asset()
-            if amount:
-                if asset:
-                    msg += ' ' + self.config.format_amount(amount) + asset
-                else:
-                    msg += ' ' + self.format_amount_and_units(amount)
-            msg += '\n' + req.get_message()
-            self.notify(msg)
-            self.receive_tab.request_list.delete_item(key)
-            self.receive_tab.do_clear()
-            self.need_update.set()
-        else:
-            self.receive_tab.request_list.refresh_item(key)
-
     @qt_event_listener
     def on_event_invoice_status(self, wallet, key, status):
         if wallet != self.wallet:
@@ -1302,27 +1211,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             self.send_tab.invoice_list.delete_item(key)
         else:
             self.send_tab.invoice_list.refresh_item(key)
-
-    @qt_event_listener
-    def on_event_payment_succeeded(self, wallet, key):
-        # sent by lnworker, redundant with invoice_status
-        if wallet != self.wallet:
-            return
-        description = self.wallet.get_label_for_rhash(key)
-        self.notify(_('Payment sent') + '\n\n' + description)
-        self.need_update.set()
-
-    @qt_event_listener
-    def on_event_payment_failed(self, wallet, key, reason):
-        if wallet != self.wallet:
-            return
-        invoice = self.wallet.get_invoice(key)
-        if invoice and invoice.is_lightning() and invoice.get_address():
-            # fixme: we should display this popup only if the user initiated the payment
-            if self.question(_('Payment failed') + '\n\n' + reason + '\n\n'+ 'Fallback to onchain payment?'):
-                self.send_tab.pay_onchain_dialog(invoice.get_outputs())
-        else:
-            self.notify(_('Payment failed') + '\n\n' + reason)
 
     def get_coins(self, **kwargs) -> Sequence[PartialTxInput]:
         coins = self.get_manually_selected_coins()
@@ -1390,73 +1278,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             task = partial(self.wallet.sign_transaction, tx, password)
         msg = _('Signing transaction...')
         WaitingDialog(self, msg, task, on_success, on_failure)
-
-    def mktx_for_open_channel(self, *, funding_sat, node_id):
-        make_tx = lambda fee_est, *, confirmed_only=False: self.wallet.lnworker.mktx_for_open_channel(
-            coins = self.get_coins(nonlocal_only=True, confirmed_only=confirmed_only),
-            funding_sat=funding_sat,
-            node_id=node_id,
-            fee_est=fee_est)
-        return make_tx
-
-    def open_channel(self, connect_str, funding_sat, push_amt):
-        try:
-            node_id, rest = extract_nodeid(connect_str)
-        except ConnStringFormatError as e:
-            self.show_error(str(e))
-            return
-        if self.wallet.lnworker.has_conflicting_backup_with(node_id):
-            msg = messages.MGS_CONFLICTING_BACKUP_INSTANCE
-            if not self.question(msg):
-                return
-        # we need to know the fee before we broadcast, because the txid is required
-        make_tx = self.mktx_for_open_channel(funding_sat=funding_sat, node_id=node_id)
-        d = ConfirmTxDialog(window=self, make_tx=make_tx, output_value=funding_sat, allow_preview=False)
-        funding_tx = d.run()
-        if not funding_tx:
-            return
-        self._open_channel(connect_str, funding_sat, push_amt, funding_tx)
-
-    @protected
-    def _open_channel(self, connect_str, funding_sat, push_amt, funding_tx, password):
-        # read funding_sat from tx; converts '!' to int value
-        funding_sat = funding_tx.output_value_for_address(DummyAddress.CHANNEL)
-        def task():
-            return self.wallet.lnworker.open_channel(
-                connect_str=connect_str,
-                funding_tx=funding_tx,
-                funding_sat=funding_sat,
-                push_amt_sat=push_amt,
-                password=password)
-        def on_failure(exc_info):
-            type_, e, traceback = exc_info
-            #self.logger.error("Could not open channel", exc_info=exc_info)
-            self.show_error(_('Could not open channel: {}').format(repr(e)))
-        WaitingDialog(self, _('Opening channel...'), task, self.on_open_channel_success, on_failure)
-
-    def on_open_channel_success(self, args):
-        chan, funding_tx = args
-        lnworker = self.wallet.lnworker
-        if not chan.has_onchain_backup():
-            data = lnworker.export_channel_backup(chan.channel_id)
-            help_text = messages.MSG_CREATED_NON_RECOVERABLE_CHANNEL
-            help_text += '\n\n' + _('Alternatively, you can save a backup of your wallet file from the File menu')
-            self.show_qrcode(
-                data, _('Save channel backup'),
-                help_text=help_text,
-                show_copy_text_btn=True)
-        n = chan.constraints.funding_txn_minimum_depth
-        message = '\n'.join([
-            _('Channel established.'),
-            _('Remote peer ID') + ':' + chan.node_id.hex(),
-            _('This channel will be usable after {} confirmations').format(n)
-        ])
-        if not funding_tx.is_complete():
-            message += '\n\n' + _('Please sign and broadcast the funding transaction')
-            self.show_message(message)
-            self.show_transaction(funding_tx)
-        else:
-            self.show_message(message)
 
     def query_choice(self, msg, choices, title=None, default_choice=None):
         # Needed by QtHandler for hardware wallets
@@ -1618,51 +1439,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         vbox.addLayout(buttons)
         d.exec_()
 
-    def show_lightning_invoice(self, invoice: Invoice):
-        from electrum.util import format_short_id
-        lnaddr = lndecode(invoice.lightning_invoice)
-        d = WindowModalDialog(self, _("Lightning Invoice"))
-        vbox = QVBoxLayout(d)
-        grid = QGridLayout()
-        pubkey_e = ShowQRLineEdit(lnaddr.pubkey.serialize().hex(), self.config, title=_("Public Key"))
-        pubkey_e.setMinimumWidth(700)
-        grid.addWidget(QLabel(_("Public Key") + ':'), 0, 0)
-        grid.addWidget(pubkey_e, 0, 1)
-        grid.addWidget(QLabel(_("Amount") + ':'), 1, 0)
-        amount_str = self.format_amount(invoice.get_amount_sat()) + ' ' + self.base_unit()
-        grid.addWidget(QLabel(amount_str), 1, 1)
-        grid.addWidget(QLabel(_("Description") + ':'), 2, 0)
-        grid.addWidget(QLabel(invoice.message), 2, 1)
-        grid.addWidget(QLabel(_("Creation time") + ':'), 3, 0)
-        grid.addWidget(QLabel(format_time(invoice.time)), 3, 1)
-        if invoice.exp:
-            grid.addWidget(QLabel(_("Expiration time") + ':'), 4, 0)
-            grid.addWidget(QLabel(format_time(invoice.time + invoice.exp)), 4, 1)
-        grid.addWidget(QLabel(_('Features') + ':'), 5, 0)
-        grid.addWidget(QLabel(', '.join(lnaddr.get_features().get_names())), 5, 1)
-        payhash_e = ShowQRLineEdit(lnaddr.paymenthash.hex(), self.config, title=_("Payment Hash"))
-        grid.addWidget(QLabel(_("Payment Hash") + ':'), 6, 0)
-        grid.addWidget(payhash_e, 6, 1)
-        fallback = lnaddr.get_fallback_address()
-        if fallback:
-            fallback_e = ShowQRLineEdit(fallback, self.config, title=_("Fallback address"))
-            grid.addWidget(QLabel(_("Fallback address") + ':'), 7, 0)
-            grid.addWidget(fallback_e, 7, 1)
-        invoice_e = ShowQRTextEdit(config=self.config)
-        invoice_e.setFont(QFont(MONOSPACE_FONT))
-        invoice_e.addCopyButton()
-        invoice_e.setText(invoice.lightning_invoice)
-        grid.addWidget(QLabel(_('Text') + ':'), 8, 0)
-        grid.addWidget(invoice_e, 8, 1)
-        r_tags = lnaddr.get_routing_info('r')
-        r_tags = '\n'.join(repr([(x[0].hex(), format_short_id(x[1]), x[2], x[3]) for x in r]) for r in r_tags)
-        routing_e = QTextEdit(str(r_tags))
-        grid.addWidget(QLabel(_("Routing Hints") + ':'), 9, 0)
-        grid.addWidget(routing_e, 9, 1)
-        vbox.addLayout(grid)
-        vbox.addLayout(Buttons(CloseButton(d),))
-        d.exec_()
-
     def create_console_tab(self):
         from .console import Console
         self.console = console = Console()
@@ -1685,8 +1461,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             'daemon': self.gui_object.daemon,
             'util': util,
             'bitcoin': bitcoin,
-            'lnutil': lnutil,
-            'channels': list(self.wallet.lnworker.channels.values()) if self.wallet.lnworker else []
         })
 
         c = commands.Commands(
@@ -1751,9 +1525,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         sb.addPermanentWidget(StatusBarButton(read_QIcon("preferences.png"), _("Preferences"), self.settings_dialog, sb_height))
         self.seed_button = StatusBarButton(read_QIcon("seed.png"), _("Seed"), self.show_seed_dialog, sb_height)
         sb.addPermanentWidget(self.seed_button)
-        self.lightning_button = StatusBarButton(read_QIcon("lightning.png"), _("Lightning Network"), self.gui_object.show_lightning_dialog, sb_height)
-        sb.addPermanentWidget(self.lightning_button)
-        self.update_lightning_icon()
         self.status_button = None
         if self.network:
             self.status_button = StatusBarButton(read_QIcon("status_disconnected.png"), _("Network"), self.gui_object.show_network_dialog, sb_height)
@@ -1787,30 +1558,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             return
         self.coincontrol_label.setText(msg)
         self.coincontrol_sb.setVisible(True)
-
-    def update_lightning_icon(self):
-        if not self.wallet.has_lightning():
-            self.lightning_button.setVisible(False)
-            return
-        if self.network is None or self.network.channel_db is None:
-            self.lightning_button.setVisible(False)
-            return
-        self.lightning_button.setVisible(True)
-
-        cur, total, progress_percent = self.network.lngossip.get_sync_progress_estimate()
-        # self.logger.debug(f"updating lngossip sync progress estimate: cur={cur}, total={total}")
-        progress_str = "??%"
-        if progress_percent is not None:
-            progress_str = f"{progress_percent}%"
-        if progress_percent and progress_percent >= 100:
-            self.lightning_button.setMaximumWidth(25)
-            self.lightning_button.setText('')
-            self.lightning_button.setToolTip(_("The Lightning Network graph is fully synced."))
-        else:
-            self.lightning_button.setMaximumWidth(25 + 5 * char_width_in_lineedit())
-            self.lightning_button.setText(progress_str)
-            self.lightning_button.setToolTip(_("The Lightning Network graph is syncing...\n"
-                                               "Payments are more likely to succeed with a more complete graph."))
 
     def update_lock_icon(self):
         icon = read_QIcon("lock.png") if self.wallet.has_password() else read_QIcon("unlock.png")
@@ -1873,23 +1620,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         if hasattr(tab, 'searchable_list'):
             tab.searchable_list.filter(t)
 
-    def new_channel_dialog(self, *, amount_sat=None, min_amount_sat=None):
-        from electrum.lnutil import MIN_FUNDING_SAT
-        from .new_channel_dialog import NewChannelDialog
-        confirmed, unconfirmed, unmatured, frozen, lightning, f_lightning = self.wallet.get_balances_for_piechart()
-        min_amount_sat = min_amount_sat or MIN_FUNDING_SAT
-        if confirmed < min_amount_sat:
-            msg = _('Not enough funds') + '\n\n' + _('You need at least {} to open a channel.').format(self.format_amount_and_units(min_amount_sat))
-            self.show_error(msg)
-            return
-        lnworker = self.wallet.lnworker
-        if not lnworker.channels and not lnworker.channel_backups:
-            msg = _('Do you want to create your first channel?') + '\n\n' + messages.MSG_LIGHTNING_WARNING
-            if not self.question(msg):
-                return
-        d = NewChannelDialog(self, amount_sat, min_amount_sat)
-        return d.run()
-
     def new_contact_dialog(self):
         d = WindowModalDialog(self, _("New Contact"))
         vbox = QVBoxLayout(d)
@@ -1907,27 +1637,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         vbox.addLayout(Buttons(CancelButton(d), OkButton(d)))
         if d.exec_():
             self.set_contact(line2.text(), line1.text())
-
-    def init_lightning_dialog(self, dialog):
-        assert not self.wallet.has_lightning()
-        if self.wallet.can_have_deterministic_lightning():
-            msg = _(
-                "Lightning is not enabled because this wallet was created with an old version of Electrum. "
-                "Create lightning keys?")
-        else:
-            msg = _(
-                "Warning: this wallet type does not support channel recovery from seed. "
-                "You will need to backup your wallet everytime you create a new channel. "
-                "Create lightning keys?")
-        if self.question(msg):
-            self._init_lightning_dialog(dialog=dialog)
-
-    @protected
-    def _init_lightning_dialog(self, *, dialog, password):
-        dialog.close()
-        self.wallet.init_lightning(password=password)
-        self.update_lightning_icon()
-        self.show_message(_('Lightning keys have been initialized.'))
 
     def show_wallet_info(self):
         dialog = WindowModalDialog(self, _("Wallet Information"))
@@ -1966,42 +1675,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             grid.addWidget(WWLabel(_("Keystore type") + ':'), cur_row, 0)
             ks_type = str(keystore_types[0]) if keystore_types else _('No keystore')
             grid.addWidget(WWLabel(ks_type), cur_row, 1)
-            cur_row += 1
-        # lightning
-        grid.addWidget(WWLabel(_('Lightning') + ':'), cur_row, 0)
-        from .util import IconLabel
-        if self.wallet.has_lightning():
-            if self.wallet.lnworker.has_deterministic_node_id():
-                grid.addWidget(WWLabel(_('Enabled')), cur_row, 1)
-            else:
-                label = IconLabel(text='Enabled, non-recoverable channels')
-                label.setIcon(read_QIcon('cloud_no'))
-                grid.addWidget(label, cur_row, 1)
-                if self.wallet.db.get('seed_type') == 'segwit':
-                    msg = _("Your channels cannot be recovered from seed, because they were created with an old version of Electrum. "
-                            "This means that you must save a backup of your wallet everytime you create a new channel.\n\n"
-                            "If you want this wallet to have recoverable channels, you must close your existing channels and restore this wallet from seed")
-                else:
-                    msg = _("Your channels cannot be recovered from seed. "
-                            "This means that you must save a backup of your wallet everytime you create a new channel.\n\n"
-                            "If you want to have recoverable channels, you must create a new wallet with an Electrum seed")
-                grid.addWidget(HelpButton(msg), cur_row, 3)
-            cur_row += 1
-            grid.addWidget(WWLabel(_('Lightning Node ID:')), cur_row, 0)
-            cur_row += 1
-            nodeid_text = self.wallet.lnworker.node_keypair.pubkey.hex()
-            nodeid_e = ShowQRLineEdit(nodeid_text, self.config, title=_("Node ID"))
-            grid.addWidget(nodeid_e, cur_row, 0, 1, 4)
-            cur_row += 1
-        else:
-            if self.wallet.can_have_lightning():
-                grid.addWidget(WWLabel('Not enabled'), cur_row, 1)
-                button = QPushButton(_("Enable"))
-                button.pressed.connect(lambda: self.init_lightning_dialog(dialog))
-                grid.addWidget(button, cur_row, 3)
-            else:
-                grid.addWidget(WWLabel(_("Not available for this wallet.")), cur_row, 1)
-                grid.addWidget(HelpButton(_("Lightning is currently restricted to HD wallets with p2wpkh addresses.")), cur_row, 2)
             cur_row += 1
         vbox.addLayout(grid)
 
@@ -2321,18 +1994,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             self.show_critical(_("Electrum was unable to parse your transaction") + ":\n" + repr(e))
             return
 
-    def import_channel_backup(self, encrypted: str):
-        if not self.question('Import channel backup?'):
-            return
-        if not self.wallet.lnworker:
-            self.show_error(_('Lightning is disabled'))
-            return
-        try:
-            self.wallet.lnworker.import_channel_backup(encrypted)
-        except Exception as e:
-            self.show_error("failed to import backup" + '\n' + str(e))
-            return
-
     def read_tx_from_qrcode(self):
         def cb(success: bool, error: str, data):
             if not success:
@@ -2344,9 +2005,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             # if the user scanned a bitcoin URI
             if data.lower().startswith(BITCOIN_BIP21_URI_SCHEME + ':'):
                 self.handle_payment_identifier(data)
-                return
-            if data.lower().startswith('channel_backup:'):
-                self.import_channel_backup(data)
                 return
             # else if the user scanned an offline signed tx
             tx = self.tx_from_text(data)
@@ -2387,19 +2045,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         tx = self.tx_from_text(text)
         if tx:
             self.show_transaction(tx)
-
-    def do_process_from_text_channel_backup(self):
-        text = text_dialog(
-            parent=self,
-            title=_('Input channel backup'),
-            header_layout=_("Channel Backup:"),
-            ok_label=_("Load backup"),
-            config=self.config,
-        )
-        if not text:
-            return
-        if text.startswith('channel_backup:'):
-            self.import_channel_backup(text)
 
     def do_process_from_file(self):
         tx = self.read_tx_from_file()
@@ -3187,20 +2832,4 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.showing_cert_mismatch_error = False
         self.close()
 
-    def rebalance_dialog(self, chan1, chan2, amount_sat=None):
-        from .rebalance_dialog import RebalanceDialog
-        if chan1 is None or chan2 is None:
-            return
-        d = RebalanceDialog(self, chan1, chan2, amount_sat)
-        d.run()
-
-    def on_swap_result(self, txid):
-        msg = _("Submarine swap") + ': ' + (_("Success") if txid else _("Expired")) + '\n\n'
-        if txid:
-            msg += _("Funding transaction") + ': ' + txid + '\n'
-            msg += _("Please remain online until the funding transaction is confirmed.")
-            self.show_message_signal.emit(msg)
-        else:
-            msg += _("Lightning funds were not received.")
-            self.show_error_signal.emit(msg)
 

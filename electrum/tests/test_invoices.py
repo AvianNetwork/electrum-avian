@@ -5,7 +5,7 @@ from . import ElectrumTestCase
 
 from electrum.simple_config import SimpleConfig
 from electrum.wallet import restore_wallet_from_text, Standard_Wallet, Abstract_Wallet
-from electrum.invoices import PR_UNPAID, PR_PAID, PR_UNCONFIRMED, BaseInvoice, Invoice, LN_EXPIRY_NEVER
+from electrum.invoices import PR_UNPAID, PR_UNCONFIRMED, BaseInvoice, Invoice
 from electrum.address_synchronizer import TX_HEIGHT_UNCONFIRMED
 from electrum.transaction import Transaction, PartialTxOutput
 from electrum.util import TxMinedInfo, InvoiceError
@@ -37,66 +37,16 @@ class TestWalletPaymentRequests(ElectrumTestCase):
         wallet2.adb.receive_tx_callback(funding_txid, funding_tx, TX_HEIGHT_UNCONFIRMED)
         return wallet2
 
-    async def test_wallet_with_ln_creates_payreq_and_gets_paid_on_ln(self):
-        text = 'bitter grass shiver impose acquire brush forget axis eager alone wine silver'
-        d = restore_wallet_from_text(text, path=self.wallet1_path, gap_limit=2, config=self.config)
-        wallet1 = d['wallet']  # type: Standard_Wallet
-        self.assertIsNotNone(wallet1.lnworker)
-        self.assertTrue(wallet1.has_lightning())
-        # create payreq
-        addr = wallet1.get_unused_address()
-        pr_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr, exp_delay=86400)
-        pr = wallet1.get_request(pr_key)
-        self.assertIsNotNone(pr)
-        self.assertTrue(pr.is_lightning())
-        self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr))
-        # get paid on LN
-        wallet1.lnworker.set_request_status(bytes.fromhex(pr.rhash), PR_PAID)
-        self.assertEqual(PR_PAID, wallet1.get_invoice_status(pr))
-
-    async def test_wallet_with_ln_creates_payreq_and_gets_paid_onchain(self):
-        text = 'bitter grass shiver impose acquire brush forget axis eager alone wine silver'
-        d = restore_wallet_from_text(text, path=self.wallet1_path, gap_limit=2, config=self.config)
-        wallet1 = d['wallet']  # type: Standard_Wallet
-        wallet1.db.put('stored_height', 1000)
-        self.assertIsNotNone(wallet1.lnworker)
-        self.assertTrue(wallet1.has_lightning())
-        # create payreq
-        addr = wallet1.get_unused_address()
-        pr_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr, exp_delay=86400)
-        pr = wallet1.get_request(pr_key)
-        self.assertIsNotNone(pr)
-        self.assertTrue(pr.is_lightning())
-        self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr))
-        self.assertEqual(1000, pr.height)
-        # get paid onchain
-        wallet2 = self.create_wallet2()  # type: Standard_Wallet
-        outputs = [PartialTxOutput.from_address_and_value(pr.get_address(), pr.get_amount_sat())]
-        tx = wallet2.mktx(outputs=outputs, fee=5000)
-        wallet1.adb.receive_tx_callback(tx.txid(), tx, TX_HEIGHT_UNCONFIRMED)
-        self.assertEqual(PR_UNCONFIRMED, wallet1.get_invoice_status(pr))
-        # tx gets mined
-        wallet1.db.put('stored_height', 1010)
-        tx_info = TxMinedInfo(height=1001,
-                              timestamp=pr.get_time() + 100,
-                              txpos=1,
-                              header_hash="01"*32)
-        wallet1.adb.add_verified_tx(tx.txid(), tx_info)
-        self.assertEqual(PR_PAID, wallet1.get_invoice_status(pr))
-
     async def test_wallet_without_ln_creates_payreq_and_gets_paid_onchain(self):
         text = 'cycle rocket west magnet parrot shuffle foot correct salt library feed song'
         d = restore_wallet_from_text(text, path=self.wallet1_path, gap_limit=2, config=self.config)
         wallet1 = d['wallet']  # type: Standard_Wallet
         wallet1.db.put('stored_height', 1000)
-        self.assertIsNone(wallet1.lnworker)
-        self.assertFalse(wallet1.has_lightning())
         # create payreq
         addr = wallet1.get_unused_address()
-        pr_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr, exp_delay=86400)
+        pr_key = wallet1.create_request(amount_sat=10000, asset=None, message="msg", address=addr, exp_delay=86400)
         pr = wallet1.get_request(pr_key)
         self.assertIsNotNone(pr)
-        self.assertFalse(pr.is_lightning())
         self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr))
         self.assertEqual(1000, pr.height)
         # get paid onchain
@@ -119,14 +69,11 @@ class TestWalletPaymentRequests(ElectrumTestCase):
         d = restore_wallet_from_text(text, path=self.wallet1_path, gap_limit=2, config=self.config)
         wallet1 = d['wallet']  # type: Standard_Wallet
         wallet1.db.put('stored_height', 1000)
-        self.assertIsNotNone(wallet1.lnworker)
-        self.assertTrue(wallet1.has_lightning())
         # create payreq
         addr = wallet1.get_unused_address()
-        pr_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr, exp_delay=86400)
+        pr_key = wallet1.create_request(amount_sat=10000, asset=None, message="msg", address=addr, exp_delay=86400)
         pr = wallet1.get_request(pr_key)
         self.assertIsNotNone(pr)
-        self.assertTrue(pr.is_lightning())
         self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr))
         self.assertEqual(1000, pr.height)
         # get paid onchain
@@ -143,70 +90,14 @@ class TestWalletPaymentRequests(ElectrumTestCase):
         wallet1.adb.add_verified_tx(tx.txid(), tx_info)
         self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr))
 
-    async def test_wallet_reuse_unused_fallback_onchain_addr_when_getting_paid_with_lightning(self):
-        text = 'bitter grass shiver impose acquire brush forget axis eager alone wine silver'
-        d = restore_wallet_from_text(text, path=self.wallet1_path, gap_limit=5, config=self.config)
-        wallet1 = d['wallet']  # type: Standard_Wallet
-        self.assertIsNotNone(wallet1.lnworker)
-        self.assertTrue(wallet1.has_lightning())
-        # create payreq1
-        addr1 = wallet1.get_unused_address()
-        pr1_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr1, exp_delay=86400)
-        pr1 = wallet1.get_request(pr1_key)
-        self.assertTrue(pr1.is_lightning())
-        self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr1))
-        self.assertEqual(addr1, pr1.get_address())
-        self.assertFalse(pr1.has_expired())
-
-        # create payreq2
-        addr2 = wallet1.get_unused_address()
-        self.assertNotEqual(addr1, addr2)
-        pr2_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr2, exp_delay=86400)
-        pr2 = wallet1.get_request(pr2_key)
-        self.assertTrue(pr2.is_lightning())
-        self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr2))
-        self.assertEqual(addr2, pr2.get_address())
-
-        # pr1 gets paid on LN
-        wallet1.lnworker.set_request_status(bytes.fromhex(pr1.rhash), PR_PAID)
-        self.assertEqual(PR_PAID, wallet1.get_invoice_status(pr1))
-
-        # create payreq3, which should auto-reuse addr1
-        addr3 = wallet1.get_unused_address()
-        self.assertEqual(addr1, addr3)
-        pr3_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr3, exp_delay=86400)
-        pr3 = wallet1.get_request(pr3_key)
-        self.assertTrue(pr3.is_lightning())
-        self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr3))
-        self.assertEqual(addr3, pr3.get_address())
-
-        # pr2 gets paid onchain
-        wallet2 = self.create_wallet2()  # type: Standard_Wallet
-        outputs = [PartialTxOutput.from_address_and_value(pr2.get_address(), pr2.get_amount_sat())]
-        tx = wallet2.mktx(outputs=outputs, fee=5000)
-        wallet1.adb.receive_tx_callback(tx.txid(), tx, TX_HEIGHT_UNCONFIRMED)
-        self.assertEqual(PR_UNCONFIRMED, wallet1.get_invoice_status(pr2))
-
-        # create payreq4, which should not reuse addr2
-        addr4 = wallet1.get_unused_address()
-        self.assertEqual(3, len({addr1, addr2, addr3, addr4}))
-        pr4_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr4, exp_delay=86400)
-        pr4 = wallet1.get_request(pr4_key)
-        self.assertTrue(pr4.is_lightning())
-        self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr4))
-        self.assertEqual(addr4, pr4.get_address())
-
     async def test_wallet_reuse_addr_of_expired_request(self):
         text = 'bitter grass shiver impose acquire brush forget axis eager alone wine silver'
         d = restore_wallet_from_text(text, path=self.wallet1_path, gap_limit=3, config=self.config)
         wallet1 = d['wallet']  # type: Standard_Wallet
-        self.assertIsNotNone(wallet1.lnworker)
-        self.assertTrue(wallet1.has_lightning())
         # create payreq1
         addr1 = wallet1.get_unused_address()
-        pr1_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr1, exp_delay=86400)
+        pr1_key = wallet1.create_request(amount_sat=10000, asset=None, message="msg", address=addr1, exp_delay=86400)
         pr1 = wallet1.get_request(pr1_key)
-        self.assertTrue(pr1.is_lightning())
         self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr1))
         self.assertEqual(addr1, pr1.get_address())
         self.assertFalse(pr1.has_expired())
@@ -217,9 +108,8 @@ class TestWalletPaymentRequests(ElectrumTestCase):
         # create payreq2
         addr2 = wallet1.get_unused_address()
         self.assertEqual(addr1, addr2)
-        pr2_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr2, exp_delay=86400)
+        pr2_key = wallet1.create_request(amount_sat=10000, asset=None, message="msg", address=addr2, exp_delay=86400)
         pr2 = wallet1.get_request(pr2_key)
-        self.assertTrue(pr2.is_lightning())
         self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr2))
         self.assertEqual(addr2, pr2.get_address())
         self.assertFalse(pr2.has_expired())
@@ -228,11 +118,9 @@ class TestWalletPaymentRequests(ElectrumTestCase):
         text = 'bitter grass shiver impose acquire brush forget axis eager alone wine silver'
         d = restore_wallet_from_text(text, path=self.wallet1_path, gap_limit=3, config=self.config)
         wallet1 = d['wallet']  # type: Standard_Wallet
-        self.assertIsNotNone(wallet1.lnworker)
-        self.assertTrue(wallet1.has_lightning())
         # create payreq1
         addr1 = wallet1.get_unused_address()
-        pr1_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr1, exp_delay=86400)
+        pr1_key = wallet1.create_request(amount_sat=10000, asset=None, message="msg", address=addr1, exp_delay=86400)
         pr1 = wallet1.get_request(pr1_key)
         self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr1))
         self.assertFalse(pr1.has_expired())
@@ -245,7 +133,7 @@ class TestWalletPaymentRequests(ElectrumTestCase):
         # create payreq2
         addr2 = wallet1.get_unused_address()
         self.assertEqual(addr1, addr2)
-        pr2_key = wallet1.create_request(amount_sat=10000, message="msg", address=addr2, exp_delay=86400)
+        pr2_key = wallet1.create_request(amount_sat=10000, asset=None, message="msg", address=addr2, exp_delay=86400)
         pr2 = wallet1.get_request(pr2_key)
         self.assertEqual(PR_UNPAID, wallet1.get_invoice_status(pr2))
         self.assertFalse(pr2.has_expired())
@@ -277,12 +165,12 @@ class TestBaseInvoice(ElectrumTestCase):
         invoice = Invoice(
             amount_msat=amount_sat * 1000,
             message="mymsg",
+            asset=None,
             time=1692716965,
-            exp=LN_EXPIRY_NEVER,
+            exp=0,
             outputs=outputs,
             bip70=None,
             height=0,
-            lightning_invoice=None,
         )
         with self.assertRaises(InvoiceError):
             invoice.amount_msat = 10**20
@@ -292,12 +180,12 @@ class TestBaseInvoice(ElectrumTestCase):
             invoice2 = Invoice(
                 amount_msat=10**20,
                 message="mymsg",
+                asset=None,
                 time=1692716965,
-                exp=LN_EXPIRY_NEVER,
+                exp=0,
                 outputs=outputs,
                 bip70=None,
                 height=0,
-                lightning_invoice=None,
             )
         with self.assertRaises(TypeError):
             invoice.time = "asd"
