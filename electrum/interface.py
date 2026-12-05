@@ -639,6 +639,12 @@ class Interface(Logger):
             return
 
         self.logger.info(f"requesting chunk from height {height}")
+        # verify_chunk needs get_hash(start_height - 1), and inside the checkpoint
+        # region that is only available at a 2016-block boundary (that is where
+        # checkpoints.json holds hashes). Align down so the lookup resolves.
+        requested_height = height
+        if height <= constants.net.max_checkpoint():
+            height = (height // 2016) * 2016
         size = 2016
         if tip is not None:
             size = min(size, tip - height + 1)
@@ -666,7 +672,11 @@ class Interface(Logger):
 
         if not conn:
             return conn, 0
-        return conn, res['count']
+        # Report headers gained past what the caller asked for, so a caller
+        # tracking a cursor advances to exactly one past the last header stored
+        # even when we aligned the request downwards.
+        num_headers = height + res['count'] - requested_height
+        return conn, max(num_headers, 0)
 
     def is_main_server(self) -> bool:
         return (self.network.interface == self or
@@ -797,7 +807,6 @@ class Interface(Logger):
         if next_height is None:
             next_height = self.tip
         last = None
-        got_less_than_spacing = False
         while last is None or height <= next_height:
             prev_last, prev_height = last, height
             if next_height > height + 10:
@@ -810,7 +819,6 @@ class Interface(Logger):
                     continue
 
                 util.trigger_callback('network_updated')
-                got_less_than_spacing = num_headers < constants.net.DGW_CHECKPOINTS_SPACING
                 height = height + num_headers
                 assert height <= next_height+1, (height, self.tip)
                 last = 'catchup'
@@ -882,7 +890,7 @@ class Interface(Logger):
             if height <= constants.net.max_checkpoint():
                 self.logger.info('not enough headers; requesting chunk')
                 real, count = await self.request_chunk(height)
-                assert count == constants.net.DGW_CHECKPOINTS_SPACING, 'Bad initial header request'
+                assert count > 0, 'Bad initial header request'
             
         if not real and not mock:
             raise Exception('unexpected bad header during binary: {}'.format(bad_header))

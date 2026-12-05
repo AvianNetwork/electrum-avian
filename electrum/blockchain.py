@@ -24,13 +24,14 @@ import os
 import threading
 import time
 import struct
+from functools import lru_cache
 from typing import Optional, Dict, Mapping, Sequence, TYPE_CHECKING, Tuple
 
 from . import util
 from .bitcoin import hash_encode, int_to_hex, rev_hex
 from .crypto import sha256d
 from . import constants
-from .util import bfh, bh2u, with_lock
+from .util import bfh, with_lock
 from .logging import get_logger, Logger
 
 import x16r_hash
@@ -49,6 +50,13 @@ X16R_LIMIT = 0x00000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 
 # MinotaurX Limit
 MINX_LIMIT = 0x000fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+
+# core returns this for a header with an unrecognised pow type; it meets no target
+HIGH_HASH = '0' + 'f' * 63
+
+# CBlockHeader::GetPoWType() == (nVersion >> 16) & 0xFF
+POW_TYPE_X16RT = 0
+POW_TYPE_MINOTAURX = 1
 
 HEADER_SIZE = 80
 
@@ -99,46 +107,51 @@ def deserialize_header(s: bytes, height: int) -> dict:
     h['block_height'] = height
     return h
 
+# Block hash == PoW hash on Avian, so this is the only hash a header needs.
+# MinotaurX costs ~1.3ms per call (yescrypt is memory-hard), so memoize on the
+# raw 80 bytes: get_hash()/can_connect()/get_chainwork() all re-ask for the same
+# headers repeatedly.
+@lru_cache(maxsize=1 << 16)
+def hash_raw_header(raw: bytes) -> str:
+    assert len(raw) == HEADER_SIZE, len(raw)
+    version = int.from_bytes(raw[0:4], 'little')
+    timestamp = int.from_bytes(raw[68:72], 'little')
+    # Mirrors CBlockHeader::ComputePoWHash in avian-core src/primitives/block.cpp.
+    # Note the comparisons are strictly-greater there, not >=.
+    if timestamp > X16RTActivationTS:
+        if timestamp > MINXActivationTS:
+            pow_type = (version >> 16) & 0xFF
+            if pow_type == POW_TYPE_X16RT:
+                raw_hash = x16rt_hash.getPoWHash(raw)
+            elif pow_type == POW_TYPE_MINOTAURX:
+                raw_hash = minotaurx_hash.getPoWHash(raw)
+            else:
+                # core returns HIGH_HASH for an unknown pow type, which cannot
+                # meet any target. Don't accept what core would reject.
+                return HIGH_HASH
+        else:
+            raw_hash = x16rt_hash.getPoWHash(raw)
+    else:
+        raw_hash = x16r_hash.getPoWHash(raw)
+    return hash_encode(raw_hash)
+
+
 def hash_header(header: dict) -> str:
     if header is None:
         return '0' * 64
     if header.get('prev_block_hash') is None:
         header['prev_block_hash'] = '00' * 32
-    if header['timestamp'] >= MINXActivationTS:
-        hdr = serialize_header(header)[:80 * 2]
-        version = int(header['version'])
-        if (version >> 16) & 0xFF == 0:
-            h = hash_raw_header_x16rt(hdr)
-            return h      
-        else:
-            h = hash_raw_header_minotaurx(hdr)
-            return h
-    elif header['timestamp'] >= X16RTActivationTS:
-        hdr = serialize_header(header)[:80 * 2]
-        h = hash_raw_header_x16rt(hdr)
-        return h
-    else:
-        hdr = serialize_header(header)[:80 * 2]
-        h = hash_raw_header_x16r(hdr)
-        return h
+    return hash_raw_header(bfh(serialize_header(header)))
 
 
-def hash_raw_header_x16r(header: str) -> str:
-    raw_hash = x16r_hash.getPoWHash(bfh(header)[:80])
-    hash_result = hash_encode(raw_hash)
-    return hash_result
+def pow_limit_for_header(header: dict) -> int:
+    """PoW limit for the algorithm this header was mined with (powTypeLimits in
+    avian-core src/kernel/chainparams.cpp)."""
+    if header['timestamp'] > MINXActivationTS:
+        if (int(header['version']) >> 16) & 0xFF == POW_TYPE_MINOTAURX:
+            return MINX_LIMIT
+    return X16R_LIMIT
 
-
-def hash_raw_header_x16rt(header: str) -> str:
-    raw_hash = x16rt_hash.getPoWHash(bfh(header)[:80])
-    hash_result = hash_encode(raw_hash)
-    return hash_result
-
-
-def hash_raw_header_minotaurx(header: str) -> str:
-    raw_hash = minotaurx_hash.getPoWHash(bfh(header)[:80])
-    hash_result = hash_encode(raw_hash)
-    return hash_result
 
 def revb(data):
     b = bytearray(data)
@@ -292,7 +305,11 @@ class Blockchain(Logger):
         return self.height() - self.get_max_forkpoint() + 1
 
     def get_name(self) -> str:
-        return self.get_hash(self.get_max_forkpoint()).lstrip('0')[0:10]
+        try:
+            return self.get_hash(self.get_max_forkpoint()).lstrip('0')[0:10]
+        except Exception:
+            # Don't crash the GUI if this chain is missing its headers file.
+            return "unknown"
 
     def check_header(self, header: dict) -> bool:
         header_hash = hash_header(header)
@@ -342,39 +359,30 @@ class Blockchain(Logger):
         self._size = os.path.getsize(p)//HEADER_SIZE if os.path.exists(p) else 0
 
     @classmethod
-    def verify_header(cls, header: dict, prev_hash: str, target: int, expected_header_hash: str=None) -> None:
+    def verify_header(cls, header: dict, prev_hash: str, target: int,
+                      expected_header_hash: str = None) -> str:
+        """Returns the header hash, so callers don't have to hash it again."""
+        # On Avian the block hash IS the PoW hash, so this single value serves
+        # both the identity check and the work check.
         _hash = hash_header(header)
         if expected_header_hash and expected_header_hash != _hash:
             raise InvalidHeader("hash mismatches with expected: {} vs {}".format(expected_header_hash, _hash))
         if prev_hash != header.get('prev_block_hash'):
             raise InvalidHeader("prev hash mismatch: %s vs %s" % (prev_hash, header.get('prev_block_hash')))
         if constants.net.TESTNET:
-            return
-        # Avian: don't check bits
-        # bits = cls.target_to_bits(target)
-        # if bits != header.get('bits'):
-        #     raise Exception("bits mismatch: %s vs %s" % (bits, header.get('bits')))
-        elif header['timestamp'] >= MINXActivationTS:
-            version = int(header['version'])
-            if (version >> 16) & 0xFF == 0:
-                hash_func = x16rt_hash.getPoWHash
-            else:
-                hash_func = minotaurx_hash.getPoWHash
-        elif header['timestamp'] >= X16RTActivationTS:
-            hash_func = x16rt_hash.getPoWHash
-        else:
-            hash_func = x16r_hash.getPoWHash
-        _powhash = rev_hex(bh2u(hash_func(bfh(serialize_header(header)))))
-        block_hash_as_num = int('0x' + _powhash, 16)
-        if block_hash_as_num > target:
-            raise InvalidHeader(f"insufficient proof of work: {block_hash_as_num} vs target {target}")
+            return _hash
+        # Avian: 'bits' is not checked against a recomputed target here; see get_target.
+        if int.from_bytes(bfh(_hash), 'big') > target:
+            raise InvalidHeader(
+                f"insufficient proof of work at height {header.get('block_height')}: "
+                f"{_hash} vs target {target:#x}")
+        return _hash
 
-
-    def verify_chunk(self, index: int, data: bytes) -> None:
+    def verify_chunk(self, start_height: int, data: bytes) -> None:
+        # note: start_height is a block height, not a 2016-chunk index.
         num = len(data) // HEADER_SIZE
-        start_height = index * 2016
         prev_hash = self.get_hash(start_height - 1)
-        target = self.get_target(index-1)
+        headers = {}
         for i in range(num):
             height = start_height + i
             try:
@@ -382,9 +390,12 @@ class Blockchain(Logger):
             except MissingHeader:
                 expected_header_hash = None
             raw_header = data[i*HEADER_SIZE : (i+1)*HEADER_SIZE]
-            header = deserialize_header(raw_header, index*2016 + i)
-            self.verify_header(header, prev_hash, target, expected_header_hash)
-            prev_hash = hash_header(header)
+            header = deserialize_header(raw_header, height)
+            headers[height] = header
+            target = self.get_target(height, headers)
+            # verify_header hands back the hash; hashing it again here would
+            # double the cost of a chunk (MinotaurX is ~1.3ms a header).
+            prev_hash = self.verify_header(header, prev_hash, target, expected_header_hash)
 
     @with_lock
     def path(self):
@@ -393,6 +404,19 @@ class Blockchain(Logger):
             filename = 'blockchain_headers'
         else:
             assert self.forkpoint > 0, self.forkpoint
+            # Defensive: there have been reports of fork chains with missing prev_hash.
+            # We can usually reconstruct it from the parent chain.
+            if self._prev_hash is None:
+                try:
+                    self._prev_hash = self.parent.get_hash(self.forkpoint - 1)
+                except Exception as e:
+                    self.logger.warning(
+                        f"Cannot reconstruct prev_hash for fork (forkpoint={self.forkpoint}). {e!r}"
+                    )
+                    self._prev_hash = '0' * 64
+
+            # Preserve historical filename format: values are left-stripped of zeroes,
+            # and can become empty (resulting in consecutive underscores).
             prev_hash = self._prev_hash.lstrip('0')
             first_hash = self._forkpoint_hash.lstrip('0')
             basename = f'fork2_{self.forkpoint}_{prev_hash}_{first_hash}'
@@ -401,16 +425,17 @@ class Blockchain(Logger):
 
 
     @with_lock
-    def save_chunk(self, index: int, chunk: bytes):
-        assert index >= 0, index
-        chunk_within_checkpoint_region = index < len(self.checkpoints)
+    def save_chunk(self, start_height: int, chunk: bytes):
+        # note: start_height is a block height, not a 2016-chunk index.
+        assert start_height >= 0, start_height
+        chunk_within_checkpoint_region = start_height <= constants.net.max_checkpoint()
         # chunks in checkpoint region are the responsibility of the 'main chain'
         if chunk_within_checkpoint_region and self.parent is not None:
             main_chain = get_best_chain()
-            main_chain.save_chunk(index, chunk)
+            main_chain.save_chunk(start_height, chunk)
             return
 
-        delta_height = (index * 2016 - self.forkpoint)
+        delta_height = (start_height - self.forkpoint)
         delta_bytes = delta_height * HEADER_SIZE
         # if this chunk contains our forkpoint, only save the part after forkpoint
         # (the part before is the responsibility of the parent)
@@ -472,7 +497,7 @@ class Blockchain(Logger):
         self.parent, parent.parent = parent.parent, self  # type: Tuple[Optional[Blockchain], Optional[Blockchain]]
         self.forkpoint, parent.forkpoint = parent.forkpoint, self.forkpoint
         self._forkpoint_hash, parent._forkpoint_hash = parent._forkpoint_hash, hash_raw_header(
-            bh2u(parent_data[:HEADER_SIZE]))
+            parent_data[:HEADER_SIZE])
         self._prev_hash, parent._prev_hash = parent._prev_hash, self._prev_hash
         # parent's new name
         os.replace(child_old_name, parent.path())
@@ -579,24 +604,21 @@ class Blockchain(Logger):
             return hash_header(header)
 
     def get_target(self, height: int, chain=None) -> int:
-        if height < len(self.checkpoints):
-            return self.checkpoints[height][1]
-        else:
-            header = self.read_header(height)
-            if header is None:
-                return MAX_TARGET
-            if header['timestamp'] >= MINXActivationTS:
-                version = int(header['version'])
-                if (version >> 16) & 0xFF == 0:
-                    return X16R_LIMIT
-                return MINX_LIMIT
-            elif header['timestamp'] >= X16RTActivationTS:
-                return X16R_LIMIT
-            elif height == 1:
-                return MINX_LIMIT
-            else:
-                return MAX_TARGET
+        """PoW limit for the algorithm the header at `height` was mined with.
 
+        note: `height` is a block height. This deliberately returns the
+        per-algorithm limit rather than the header's own bits-derived target,
+        which is what this client has always checked against. `chain` is an
+        in-flight {height: header} map for headers not yet written to disk.
+        """
+        if height < 0:
+            return MAX_TARGET
+        header = (chain or {}).get(height)
+        if header is None:
+            header = self.read_header(height)
+        if header is None:
+            return MAX_TARGET
+        return pow_limit_for_header(header)
 
     def convbignum(self, bits):
         MM = 256 * 256 * 256
