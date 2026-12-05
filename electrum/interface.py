@@ -130,6 +130,39 @@ def assert_list_or_tuple(val: Any) -> None:
         raise RequestCorrupted(f'{val!r} should be a list or tuple')
 
 
+class MessageTooLargeError(MemoryError):
+    """An incoming server message exceeded NETWORK_MAX_INCOMING_MSG_SIZE."""
+
+
+class _ExplainedNewlineFramer(NewlineFramer):
+    """NewlineFramer whose over-size error says what to do about it.
+
+    aiorpcx drops the oversized message, logs repr(exc) at warning level and
+    carries on (see SessionBase._process_messages_loop). The request that
+    message answered is therefore never resolved: it times out, the interface
+    is torn down and reconnects, and the same request fails the same way. A
+    wallet whose history does not fit in one message never finishes syncing.
+
+    aiorpcx's own text names neither the cause nor the setting, so it is
+    replaced here with something a user can act on.
+    """
+
+    async def receive_message(self):
+        try:
+            return await super().receive_message()
+        except MessageTooLargeError:
+            raise
+        except MemoryError:
+            raise MessageTooLargeError(
+                f"server message exceeded network_max_incoming_msg_size "
+                f"({self.max_size:,d} bytes) and was dropped. The request it "
+                f"answered will time out and be retried, and will fail again, "
+                f"so syncing cannot finish. Raise network_max_incoming_msg_size "
+                f"in the config file (0 disables the limit entirely, at the "
+                f"cost of the anti-DoS bound)."
+            ) from None
+
+
 class NotificationSession(RPCSession):
 
     def __init__(self, *args, interface: 'Interface', **kwargs):
@@ -217,7 +250,7 @@ class NotificationSession(RPCSession):
         # overridden so that max_size can be customized
         max_size = self.interface.network.config.NETWORK_MAX_INCOMING_MSG_SIZE
         assert max_size > 500_000, f"{max_size=} (< 500_000) is too small"
-        return NewlineFramer(max_size=max_size)
+        return _ExplainedNewlineFramer(max_size=max_size)
 
     async def close(self, *, force_after: int = None):
         """Closes the connection and waits for it to be closed.

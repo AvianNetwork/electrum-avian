@@ -856,7 +856,18 @@ class SimpleConfig(Logger):
     NETWORK_OFFLINE = ConfigVar('offline', default=False, type_=bool)
     NETWORK_SKIPMERKLECHECK = ConfigVar('skipmerklecheck', default=False, type_=bool)
     NETWORK_SERVERFINGERPRINT = ConfigVar('serverfingerprint', default=None, type_=str)
-    NETWORK_MAX_INCOMING_MSG_SIZE = ConfigVar('network_max_incoming_msg_size', default=1_000_000, type_=int)  # in bytes
+    # Upstream's 1 MB is too small here: one blockchain.scripthash.get_history
+    # response is ~90 bytes per transaction, so a single busy address passes it
+    # at roughly 11k transactions, and the Avian asset calls add more on top.
+    # Exceeding it is not a soft failure -- aiorpcx drops the message, so the
+    # request never resolves and the wallet retries it forever (see
+    # _ExplainedNewlineFramer in interface.py). This setting is reachable
+    # neither from the GUI nor the CLI, which is disabled in this fork, so the
+    # default has to be the working value rather than something to tune.
+    # 8 MB covers ~90k transactions on one address; the cost is the anti-DoS
+    # bound, which a malicious server could hold per connection, so worst case
+    # is this times NUM_TARGET_CONNECTED_SERVERS (10) = 80 MB.
+    NETWORK_MAX_INCOMING_MSG_SIZE = ConfigVar('network_max_incoming_msg_size', default=8_000_000, type_=int)  # in bytes
     NETWORK_TIMEOUT = ConfigVar('network_timeout', default=None, type_=int)
 
     WALLET_BATCH_RBF = ConfigVar('batch_rbf', default=False, type_=bool)
