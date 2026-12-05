@@ -98,7 +98,7 @@ class HistorySortModel(QSortFilterProxyModel):
             return False
 
 def get_item_key(tx_item):
-    return tx_item.get('txid') or tx_item['payment_hash']
+    return tx_item['txid']
 
 
 class HistoryNode(CustomNode):

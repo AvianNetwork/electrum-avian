@@ -103,7 +103,6 @@ if TYPE_CHECKING:
     from . import ElectrumGui
 
 
-LN_NUM_PAYMENT_ATTEMPTS = 10
 
 
 class StatusBarButton(QToolButton):

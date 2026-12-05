@@ -222,4 +222,3 @@ class RequestList(MyTreeView):
         def set_visible(col: int, b: bool):
             self.showColumn(col) if b else self.hideColumn(col)
         set_visible(self.Columns.ADDRESS, False)
-        set_visible(self.Columns.LN_RHASH, False)
