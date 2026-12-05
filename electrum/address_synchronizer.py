@@ -549,8 +549,14 @@ class AddressSynchronizer(Logger, EventListener):
     def receive_history_callback(self, addr: str, hist, tx_fees: Dict[str, int]):
         with self.lock:
             old_hist = self.get_address_history(addr)
+            # `hist` is a list, so testing membership against it directly makes
+            # this loop O(len(old_hist) * len(hist)). On an address with 15k
+            # transactions that is ~225M tuple comparisons, over a second of
+            # blocking work, and it runs on the event loop while holding
+            # self.lock, so it stalls every other network task with it.
+            hist_set = set(hist)
             for tx_hash, height in old_hist.items():
-                if (tx_hash, height) not in hist:
+                if (tx_hash, height) not in hist_set:
                     # make tx local
                     self.unverified_tx.pop(tx_hash, None)
                     self.unconfirmed_tx.pop(tx_hash, None)
