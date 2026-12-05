@@ -58,6 +58,9 @@ HIGH_HASH = '0' + 'f' * 63
 POW_TYPE_X16RT = 0
 POW_TYPE_MINOTAURX = 1
 
+# consensus.powTypeLimits, indexed by pow type
+POW_TYPE_LIMITS = [X16R_LIMIT, MINX_LIMIT]
+
 HEADER_SIZE = 80
 
 DGW_PASTBLOCKS = 180
@@ -145,12 +148,19 @@ def hash_header(header: dict) -> str:
 
 
 def pow_limit_for_header(header: dict) -> int:
-    """PoW limit for the algorithm this header was mined with (powTypeLimits in
-    avian-core src/kernel/chainparams.cpp)."""
-    if header['timestamp'] > MINXActivationTS:
-        if (int(header['version']) >> 16) & 0xFF == POW_TYPE_MINOTAURX:
-            return MINX_LIMIT
-    return X16R_LIMIT
+    """PoW limit a header's target must not exceed.
+
+    Mirrors CheckProofOfWork in avian-core src/pow.cpp: past powForkTime the
+    limit is per-algorithm (powTypeLimits), before it the global powLimit.
+    """
+    if header['timestamp'] > MINXActivationTS:  # == consensus.powForkTime
+        pow_type = (int(header['version']) >> 16) & 0xFF
+        if pow_type >= len(POW_TYPE_LIMITS):
+            # core's CheckProofOfWorkDualAlgo returns false for a pow type it
+            # has no limit for, so the block is simply invalid.
+            raise InvalidHeader(f"unknown pow type: {pow_type}")
+        return POW_TYPE_LIMITS[pow_type]
+    return MAX_TARGET
 
 
 def revb(data):
@@ -219,10 +229,9 @@ def read_blockchains(config: 'SimpleConfig'):
 def get_best_chain() -> 'Blockchain':
     return blockchains[constants.net.GENESIS]
 
-# block hash -> chain work; up to and including that block
-_CHAINWORK_CACHE = {
-    "0000000000000000000000000000000000000000000000000000000000000000": 0,  # virtual block at height -1
-}  # type: Dict[str, int]
+# block hash -> chain work; up to and including that block.
+# Only populated above max_checkpoint(); the checkpointed prefix is a constant.
+_CHAINWORK_CACHE = {}  # type: Dict[str, int]
 
 def init_headers_file_for_best_chain():
     b = get_best_chain()
@@ -371,7 +380,9 @@ class Blockchain(Logger):
             raise InvalidHeader("prev hash mismatch: %s vs %s" % (prev_hash, header.get('prev_block_hash')))
         if constants.net.TESTNET:
             return _hash
-        # Avian: 'bits' is not checked against a recomputed target here; see get_target.
+        # `target` comes from the header's own bits, bounded by its algorithm's
+        # pow limit (see get_target), so this is core's "proof of work matches
+        # claimed amount" check.
         if int.from_bytes(bfh(_hash), 'big') > target:
             raise InvalidHeader(
                 f"insufficient proof of work at height {header.get('block_height')}: "
@@ -604,21 +615,45 @@ class Blockchain(Logger):
             return hash_header(header)
 
     def get_target(self, height: int, chain=None) -> int:
-        """PoW limit for the algorithm the header at `height` was mined with.
+        """The target the header at `height` must beat.
 
-        note: `height` is a block height. This deliberately returns the
-        per-algorithm limit rather than the header's own bits-derived target,
-        which is what this client has always checked against. `chain` is an
-        in-flight {height: header} map for headers not yet written to disk.
+        Port of CheckProofOfWorkDualAlgo / CheckProofOfWorkImpl in avian-core
+        src/pow.cpp: the header's own bits-derived target, rejected if it
+        exceeds the PoW limit for its algorithm.
+
+        note: `height` is a block height. `chain` is an in-flight
+        {height: header} map for headers not yet written to disk.
+
+        This does NOT re-derive the difficulty from the retarget schedule
+        (DGW before powForkTime, per-algorithm LWMA after). Doing so needs a
+        long window of prior headers per block and is far too slow for bulk
+        sync. So this confirms the work claimed by a header was actually done
+        and that the claim is within the algorithm's limit; it does not
+        confirm the claim is the one the schedule demanded.
         """
         if height < 0:
             return MAX_TARGET
+        # checkpoints[k] is (hash, target) for the block at height k*2016+2015.
+        # Prefer the pinned value, and it is the only one available for the
+        # checkpointed prefix, whose headers are not stored on disk.
+        if height <= constants.net.max_checkpoint() and (height + 1) % 2016 == 0:
+            return self.checkpoints[height // 2016][1]
         header = (chain or {}).get(height)
         if header is None:
             header = self.read_header(height)
         if header is None:
-            return MAX_TARGET
-        return pow_limit_for_header(header)
+            raise MissingHeader(height)
+        return self.target_from_header(header)
+
+    @classmethod
+    def target_from_header(cls, header: dict) -> int:
+        target = cls.bits_to_target(header['bits'])  # raises if negative/overflowing
+        if target == 0:
+            raise InvalidHeader("target is zero")
+        limit = pow_limit_for_header(header)
+        if target > limit:
+            raise InvalidHeader(f"target {target:#x} exceeds pow limit {limit:#x}")
+        return target
 
     def convbignum(self, bits):
         MM = 256 * 256 * 256
@@ -723,10 +758,19 @@ class Blockchain(Logger):
         return bitsN << 24 | bitsBase
 
     def chainwork_of_header_at_height(self, height: int) -> int:
-        """work done by single header at given height"""
-        target = self.get_target(height)
-        work = ((2 ** 256 - target - 1) // (target + 1)) + 1
-        return work
+        """Work done by a single header.
+
+        Matches GetBlockProof in avian-core src/chain.cpp, which is what
+        nChainWork accumulates (src/node/blockstorage.cpp): derived from the
+        block's own nBits with no per-algorithm normalisation, so X16RT and
+        MinotaurX work are directly comparable.
+        """
+        try:
+            target = self.get_target(height)
+        except (MissingHeader, InvalidHeader):
+            # core returns 0 work for a block whose bits don't derive a target
+            return 0
+        return ((2 ** 256 - target - 1) // (target + 1)) + 1
 
     @with_lock
     def get_chainwork(self, height=None) -> int:
@@ -736,29 +780,28 @@ class Blockchain(Logger):
             # On testnet/regtest, difficulty works somewhat different.
             # It's out of scope to properly implement that.
             return height
-        
-        last_retarget = height // 2016 * 2016 - 1
-        cached_height = last_retarget
-        while _CHAINWORK_CACHE.get(self.get_hash(cached_height)) is None:
-            if cached_height <= -1:
-                break
-            cached_height -= 2016
-        assert cached_height >= -1, cached_height
-        running_total = _CHAINWORK_CACHE[self.get_hash(cached_height)]
-        while cached_height < last_retarget:
-            work_in_chunk = 0
-            for i in range(2016):
-                work_in_chunk += self.chainwork_of_header_at_height(cached_height + i + 1)
-            cached_height += 2016
-            running_total += work_in_chunk
-            _CHAINWORK_CACHE[self.get_hash(cached_height)] = running_total
-        
-        work_in_last_partial_chunk = 0
-        for i in range(height - cached_height):
-            work_in_last_partial_chunk += self.chainwork_of_header_at_height(cached_height + i + 1)
-        assert cached_height + i + 1 == height
 
-        return running_total + work_in_last_partial_chunk
+        # The checkpointed prefix is pinned by checkpoints.json, so every chain
+        # this could be compared against shares it and its work cancels out.
+        # Most of its headers aren't even stored on disk. Count it as a flat
+        # minimum rather than reading millions of headers to sum a constant.
+        max_cp = constants.net.max_checkpoint()
+        min_work = ((2 ** 256 - MAX_TARGET - 1) // (MAX_TARGET + 1)) + 1
+        if height <= max_cp:
+            return (height + 1) * min_work
+
+        # Keyed on the block hash, so a reorg that rewrites these heights gets
+        # a different key rather than a stale total. One (memoized) PoW hash.
+        cache_key = self.get_hash(height)
+        cached = _CHAINWORK_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        running_total = (max_cp + 1) * min_work
+        for h in range(max_cp + 1, height + 1):
+            running_total += self.chainwork_of_header_at_height(h)
+        _CHAINWORK_CACHE[cache_key] = running_total
+        return running_total
 
     def can_connect(self, header: dict, check_height: bool=True) -> bool:
         if header is None:
@@ -777,7 +820,7 @@ class Blockchain(Logger):
         headers = {header.get('block_height'): header}
         try:
             target = self.get_target(height, headers)
-        except MissingHeader:
+        except (MissingHeader, InvalidHeader):
             return False
         try:
             self.verify_header(header, prev_hash, target)
@@ -798,12 +841,15 @@ class Blockchain(Logger):
             return False
 
     def get_checkpoints(self):
-        # for each chunk, store the hash of the last block and the target after the chunk
+        # For each 2016-block chunk: the hash and target of its LAST block,
+        # i.e. heights 2015, 4031, ... -- matching contrib/checkpoint_generator.py.
+        # Targets are per-block on Avian, so this is that block's own target,
+        # not a value that applies to the chunk.
         cp = []
         n = self.height() // 2016
         for index in range(n):
-            h = self.get_hash((index+1) * 2016 -1)
-            target = self.get_target(index)
+            h = self.get_hash((index+1) * 2016 - 1)
+            target = self.get_target((index+1) * 2016 - 1)
             cp.append((h, target))
         return cp
 
