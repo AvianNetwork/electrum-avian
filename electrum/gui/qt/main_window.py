@@ -483,23 +483,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
     def on_event_on_history(self, *args):
         self.on_fx_history()
 
-    #@qt_event_listener
-    #def on_event_gossip_db_loaded(self, *args):
-    #    self.channels_list.gossip_db_loaded.emit(*args)
-
-    #@qt_event_listener
-    #def on_event_channels_updated(self, *args):
-    #    wallet = args[0]
-    #    if wallet == self.wallet:
-    #        self.channels_list.update_rows.emit(*args)
-
-    #@qt_event_listener
-    #def on_event_channel(self, *args):
-    #    wallet = args[0]
-    #    if wallet == self.wallet:
-    #        self.channels_list.update_single_row.emit(*args)
-    #        self.update_status()
-
     @qt_event_listener
     def on_event_banner(self, *args):
         self.console.showMessage(args[0])
@@ -782,8 +765,6 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
             tools_menu.addAction(_("Electrum preferences"), self.settings_dialog)
 
         tools_menu.addAction(_("&Network"), self.gui_object.show_network_dialog).setEnabled(bool(self.network))
-        if self.network and self.network.local_watchtower:
-            tools_menu.addAction(_("Local &Watchtower"), self.gui_object.show_watchtower_dialog)
         tools_menu.addAction(_("&Plugins"), self.plugins_dialog)
         tools_menu.addSeparator()
         tools_menu.addAction(_("&Sign/verify message"), self.sign_verify_message)
