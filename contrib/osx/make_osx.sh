@@ -260,11 +260,14 @@ find "dist/${PACKAGE}.app" -type f -print0 | sort -z | xargs -0 shasum -a 256 | 
 DoCodeSignMaybe "app bundle" "dist/${PACKAGE}.app"
 
 if [ ! -z "$CODESIGN_CERT" ]; then
-    if [ ! -z "$APPLE_ID_USER" ]; then
+    # either set of notarytool credentials will do; notarize_app.sh picks
+    if [ ! -z "$APPLE_API_KEY" ] || [ ! -z "$APPLE_ID_USER" ]; then
         info "Notarizing .app with Apple's central server..."
         "${CONTRIB_OSX}/notarize_app.sh" "dist/${PACKAGE}.app" || fail "Could not notarize binary."
     else
-        warn "AppleID details not set! Skipping Apple notarization."
+        warn "Notarization credentials not set! Skipping Apple notarization."
+        warn "Set APPLE_API_KEY, APPLE_API_KEY_ID and APPLE_API_ISSUER,"
+        warn "or APPLE_ID_USER, APPLE_ID_PASSWORD and APPLE_TEAM_ID."
     fi
 fi
 
