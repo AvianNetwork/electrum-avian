@@ -1764,6 +1764,22 @@ class AddressSynchronizer(Logger, EventListener):
                 continue
         return coins
 
+    def is_coinbase_tx(self, tx_hash: str) -> bool:
+        """Whether tx_hash is a coinbase, i.e. pays out a mining reward.
+
+        Read from the is_coinbase flag add_transaction() stored against each
+        output of ours, which is the same flag get_balance() and get_utxos()
+        use to decide whether a coin has matured. Reading it here keeps what
+        the history shows and what is actually spendable in step, and needs no
+        deserialisation of the transaction.
+        """
+        with self.transaction_lock:
+            for addr in self.db.get_txo_addresses(tx_hash):
+                for (_v, _asset, is_cb) in self.db.get_txo_addr(tx_hash, addr).values():
+                    if is_cb:
+                        return True
+            return False
+
     def is_used(self, address: str) -> bool:
         return self.get_address_history_len(address) != 0
 

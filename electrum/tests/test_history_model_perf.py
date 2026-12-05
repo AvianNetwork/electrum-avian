@@ -60,6 +60,9 @@ class _StubADB:
     def get_tx_fee(self, txid):
         return None
 
+    def is_coinbase_tx(self, tx_hash):
+        return False
+
 
 class _StubWallet:
     db = _StubDB()

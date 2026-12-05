@@ -74,6 +74,7 @@ from .storage import StorageEncryptionVersion, WalletStorage
 from .wallet_db import WalletDB
 from .ipfs_db import IPFSDB
 from . import transaction, bitcoin, coinchooser, paymentrequest, ecc, bip32
+from . import constants
 from .transaction import (Transaction, TxInput, UnknownTxinType, TxOutput,
                           PartialTransaction, PartialTxInput, PartialTxOutput, TxOutpoint, script_GetOp)
 from .plugin import run_hook
@@ -1656,6 +1657,15 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                 status = 0
             else:
                 status = 2  # not SPV verified
+        elif self.adb.is_coinbase_tx(tx_hash) and conf < constants.net.COINBASE_MATURITY:
+            # A mining reward cannot be spent until it matures, which takes
+            # COINBASE_MATURITY blocks, not the six that mark an ordinary
+            # payment as settled. Showing it as fully confirmed after six
+            # would claim the coins are usable while get_balance() is still
+            # counting them as unmatured. So the clock runs over maturity.
+            maturity = constants.net.COINBASE_MATURITY
+            status = 3 + min(1 + (conf * 5) // maturity, 5)
+            extra.append(_('immature'))
         else:
             status = 3 + min(conf, 6)
         time_str = format_time(timestamp) if timestamp else _("unknown")
