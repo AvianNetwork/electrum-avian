@@ -23,13 +23,11 @@
 import os
 import threading
 import time
-import struct
 from functools import lru_cache
 from typing import Optional, Dict, Mapping, Sequence, TYPE_CHECKING, Tuple
 
 from . import util
 from .bitcoin import hash_encode, int_to_hex, rev_hex
-from .crypto import sha256d
 from . import constants
 from .util import bfh, with_lock
 from .logging import get_logger, Logger
@@ -63,17 +61,11 @@ POW_TYPE_LIMITS = [X16R_LIMIT, MINX_LIMIT]
 
 HEADER_SIZE = 80
 
-DGW_PASTBLOCKS = 180
-
+# consensus.vUpgrades[UPGRADE_X16RT_SWITCH].nTimestamp
 X16RTActivationTS = 1638847406
+# consensus.vUpgrades[UPGRADE_DUAL_ALGO].nTimestamp == consensus.powForkTime
 MINXActivationTS = 1638847407
-MINXActivationBlock = 274564
 
-def set_constants():
-    global X16RTActivationTS, MINXActivationTS, MINXActivationBlock
-    X16RTActivationTS = 1638847406
-    MINXActivationTS = 1638847407
-    MINXActivationBlock = 274564
 
 class MissingHeader(Exception):
     pass
@@ -161,12 +153,6 @@ def pow_limit_for_header(header: dict) -> int:
             raise InvalidHeader(f"unknown pow type: {pow_type}")
         return POW_TYPE_LIMITS[pow_type]
     return MAX_TARGET
-
-
-def revb(data):
-    b = bytearray(data)
-    b.reverse()
-    return bytes(b)
 
 
 # key: blockhash hex at forkpoint
@@ -654,70 +640,6 @@ class Blockchain(Logger):
         if target > limit:
             raise InvalidHeader(f"target {target:#x} exceeds pow limit {limit:#x}")
         return target
-
-    def convbignum(self, bits):
-        MM = 256 * 256 * 256
-        a = bits % MM
-        if a < 0x8000:
-            a *= 256
-        target = a * pow(2, 8 * (bits // MM - 3))
-        return target
-
-    # DGW (Dark Wave Gravity Difficulty)
-    def get_target_dgwv3(self, height, chain=None) -> int:
-
-        def get_block_reading_from_height(height):
-            last = None
-            try:
-                last = chain.get(height)
-            except Exception:
-                pass
-            if last is None:
-                last = self.read_header(height)
-            if last is None:
-                raise NotEnoughHeaders()
-            return last
-
-        # params
-        BlockReading = get_block_reading_from_height(height - 1)
-        nActualTimespan = 0
-        LastBlockTime = 0
-        PastBlocksMin = DGW_PASTBLOCKS
-        PastBlocksMax = DGW_PASTBLOCKS
-        CountBlocks = 0
-        PastDifficultyAverage = 0
-        PastDifficultyAveragePrev = 0
-
-        for _ in range(PastBlocksMax):
-            CountBlocks += 1
-
-            if CountBlocks <= PastBlocksMin:
-                if CountBlocks == 1:
-                    PastDifficultyAverage = self.convbignum(BlockReading.get('bits'))
-                else:
-                    bnNum = self.convbignum(BlockReading.get('bits'))
-                    PastDifficultyAverage = ((PastDifficultyAveragePrev * CountBlocks) + (bnNum)) // (CountBlocks + 1)
-                PastDifficultyAveragePrev = PastDifficultyAverage
-
-            if LastBlockTime > 0:
-                Diff = (LastBlockTime - BlockReading.get('timestamp'))
-                nActualTimespan += Diff
-            LastBlockTime = BlockReading.get('timestamp')
-
-            BlockReading = get_block_reading_from_height((height - 1) - CountBlocks)
-
-        bnNew = PastDifficultyAverage
-        nTargetTimespan = CountBlocks * 30  # 30 second
-
-        nActualTimespan = max(nActualTimespan, nTargetTimespan // 3)
-        nActualTimespan = min(nActualTimespan, nTargetTimespan * 3)
-
-        # retarget
-        bnNew *= nActualTimespan
-        bnNew //= nTargetTimespan
-        bnNew = min(bnNew, MAX_TARGET)
-
-        return bnNew
 
     @classmethod
     def bits_to_target(cls, bits: int) -> int:

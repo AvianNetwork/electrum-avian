@@ -74,10 +74,8 @@ class BurnAddresses(NamedTuple):
 class AbstractNet:
     GENESIS = None
     CHECKPOINTS = None
-    DGW_CHECKPOINTS = None
-    DGW_CHECKPOINTS_SPACING = 0
-    DGW_CHECKPOINTS_START = 0
-    MATURE = 0
+    # consensus.h COINBASE_MATURITY in avian-core
+    COINBASE_MATURITY = 100
 
     NET_NAME: str
     TESTNET: bool
@@ -107,9 +105,8 @@ class AvianMainnet(AbstractNet):
     WIF_PREFIX = 128
     ADDRTYPE_P2PKH = 60
     ADDRTYPE_P2SH = 122
-    ADDRTYPE_P2SH_ALT = 122
-    MATURE = 60
-    SEGWIT_HRP = "mc"
+    COINBASE_MATURITY = 100
+    SEGWIT_HRP = "avn"  # chainparams.cpp bech32_hrp
     BOLT11_HRP = SEGWIT_HRP
     GENESIS = "000000cdb10fc01df7fba251f2168ef7cd7854b571049db4902c315694461dd0"
     DEFAULT_PORTS = {'t': '50001', 's': '50002'}
