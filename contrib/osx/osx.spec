@@ -21,20 +21,12 @@ block_cipher = None
 hiddenimports = []
 hiddenimports += collect_submodules('pkg_resources')  # workaround for https://github.com/pypa/setuptools/issues/1963
 hiddenimports += collect_submodules('trezorlib')
-hiddenimports += collect_submodules('safetlib')
 hiddenimports += collect_submodules('btchip')          # device plugin: ledger
 hiddenimports += collect_submodules('ledger_bitcoin')  # device plugin: ledger
-hiddenimports += collect_submodules('keepkeylib')
 hiddenimports += collect_submodules('websocket')
-hiddenimports += collect_submodules('ckcc')
-hiddenimports += collect_submodules('bitbox02')
-hiddenimports += ['electrum.plugins.jade.jade']
-hiddenimports += ['electrum.plugins.jade.jadepy.jade']
-hiddenimports += ['PyQt5.QtPrintSupport']  # needed by Revealer
 
 datas = [
     (electrum + PYPKG + '/*.json', PYPKG),
-    (electrum + PYPKG + '/lnwire/*.csv', PYPKG + '/lnwire'),
     (electrum + PYPKG + '/wordlist/*.txt', PYPKG + '/wordlist'),
     (electrum + PYPKG + '/locale', PYPKG + '/locale'),
     (electrum + PYPKG + '/plugins', PYPKG + '/plugins'),
@@ -42,11 +34,7 @@ datas = [
     (electrum + PYPKG + '/gui/fonts', PYPKG + '/gui/fonts'),
 ]
 datas += collect_data_files('trezorlib')
-datas += collect_data_files('safetlib')
 datas += collect_data_files('btchip')
-datas += collect_data_files('keepkeylib')
-datas += collect_data_files('ckcc')
-datas += collect_data_files('bitbox02')
 datas += collect_data_files('multiformats_config')
 
 # Add libusb so Trezor and Safe-T mini will work
@@ -114,7 +102,9 @@ app = BUNDLE(
     version = VERSION,
     name=PACKAGE + '.app',
     icon=electrum+ICONS_FILE,
-    bundle_identifier=None,
+    # codesign and notarytool both key off this, and it must stay the same
+    # across releases. It was None, leaving PyInstaller to derive one.
+    bundle_identifier=os.environ.get("ELECTRUM_BUNDLE_ID", "network.avn.electrum"),
     info_plist={
         'NSHighResolutionCapable': 'True',
         'NSSupportsAutomaticGraphicsSwitching': 'True',

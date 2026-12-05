@@ -11,14 +11,23 @@ cd $here
 
 CERT_FILE=${CERT_FILE:-~/codesigning/cert.pem}
 KEY_FILE=${KEY_FILE:-~/codesigning/key.pem}
-if [[ ! -f "$CERT_FILE" ]]; then
-    ls "$CERT_FILE"
+# What Windows shows as the signed product, in SmartScreen, in the UAC
+# prompt and in the file's properties. These said "Electrum" and
+# electrum.org, which is upstream, not this project.
+SIGN_NAME=${SIGN_NAME:-Electrum-Avian}
+SIGN_URL=${SIGN_URL:-https://github.com/AvianNetwork/electrum-avian}
+TIMESTAMP_URL=${TIMESTAMP_URL:-http://timestamp.digicert.com/}
+if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
     echo "Make sure that $CERT_FILE and $KEY_FILE exist"
+    exit 1
 fi
 
 if ! which osslsigncode > /dev/null 2>&1; then
     echo "Please install osslsigncode"
+    exit 1
 fi
+
+set -e
 
 rm -rf signed
 mkdir -p signed >/dev/null 2>&1
@@ -33,9 +42,9 @@ for f in $(ls *.exe); do
         -h sha256 \
         -certs "$CERT_FILE" \
         -key "$KEY_FILE" \
-        -n "Electrum" \
-        -i "https://electrum.org/" \
-        -t "http://timestamp.digicert.com/" \
+        -n "$SIGN_NAME" \
+        -i "$SIGN_URL" \
+        -t "$TIMESTAMP_URL" \
         -in "$f" \
         -out "../signed/$f"
     ls "../signed/$f" -lah
