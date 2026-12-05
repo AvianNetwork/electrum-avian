@@ -28,7 +28,7 @@ import sys
 import time
 import datetime
 from datetime import date
-from typing import TYPE_CHECKING, Tuple, Dict, Any
+from typing import TYPE_CHECKING, Tuple, Dict, Any, List, Optional
 import threading
 import enum
 from decimal import Decimal
@@ -56,6 +56,7 @@ from .util import (read_QIcon, MONOSPACE_FONT, Buttons, CancelButton, OkButton,
                    filename_field, AcceptFileDragDrop, WindowModalDialog,
                    CloseButton, webopen, WWLabel, ColorScheme)
 from .my_treeview import MyTreeView
+from .rate_limiter import rate_limited
 
 if TYPE_CHECKING:
     from electrum.wallet import Abstract_Wallet
@@ -105,14 +106,52 @@ class HistoryNode(CustomNode):
 
     model: 'HistoryModel'
 
+    def get_sort_key(self, index: QModelIndex, col: int):
+        """The one sort key for `col`, and nothing else.
+
+        The sort proxy asks for this O(n log n) times per refresh, twice per
+        comparison, so it must not do a row's worth of work. In particular no
+        sort key needs the transaction's status, so this does not go anywhere
+        near wallet.get_tx_status().
+        """
+        tx_item = self.get_data()
+        if col == HistoryColumns.STATUS:
+            # respect sort order of self.transactions (wallet.get_full_history)
+            return -index.row()
+        elif col == HistoryColumns.DESCRIPTION:
+            return tx_item['label'] if 'label' in tx_item else None
+        elif col == HistoryColumns.ASSET:
+            return tx_item.get('asset', '')
+        elif col == HistoryColumns.AMOUNT:
+            return tx_item['bc_value'].value if 'bc_value' in tx_item else 0
+        elif col == HistoryColumns.BALANCE:
+            return tx_item['balance'].value if 'balance' in tx_item else 0
+        elif col == HistoryColumns.FIAT_VALUE:
+            return tx_item['fiat_value'].value if 'fiat_value' in tx_item else None
+        elif col == HistoryColumns.FIAT_ACQ_PRICE:
+            return tx_item['acquisition_price'].value if 'acquisition_price' in tx_item else None
+        elif col == HistoryColumns.FIAT_CAP_GAINS:
+            return tx_item['capital_gain'].value if 'capital_gain' in tx_item else None
+        elif col == HistoryColumns.TXID:
+            return tx_item['txid']
+        elif col == HistoryColumns.SHORT_ID:
+            txpos_in_block = tx_item.get('txpos_in_block')
+            if txpos_in_block is not None and txpos_in_block >= 0:
+                return f"{tx_item['height']}x{txpos_in_block}"
+            return None
+        raise KeyError(col)  # as the dict lookup this replaced did
+
     def get_data_for_role(self, index: QModelIndex, role: Qt.ItemDataRole) -> QVariant:
         # note: this method is performance-critical.
         # it is called a lot, and so must run extremely fast.
         assert index.isValid()
         col = index.column()
+        if role == ROLE_SORT_ORDER:
+            # answered first: the sort proxy is by far the heaviest caller, and
+            # it needs none of the work below.
+            return QVariant(self.get_sort_key(index, col))
         window = self.model.window
         tx_item = self.get_data()
-        timestamp = tx_item['timestamp']
         short_id = None
         tx_hash = tx_item['txid']
         txpos_in_block = tx_item.get('txpos_in_block')
@@ -125,29 +164,6 @@ class HistoryNode(CustomNode):
             tx_mined_info = self.model._tx_mined_info_from_tx_item(tx_item)
             status, status_str = window.wallet.get_tx_status(tx_hash, tx_mined_info)
 
-        if role == ROLE_SORT_ORDER:
-            d = {
-                HistoryColumns.STATUS:
-                    # respect sort order of self.transactions (wallet.get_full_history)
-                    -index.row(),
-                HistoryColumns.DESCRIPTION:
-                    tx_item['label'] if 'label' in tx_item else None,
-                HistoryColumns.ASSET:
-                    tx_item.get('asset', ''),
-                HistoryColumns.AMOUNT:
-                    (tx_item['bc_value'].value if 'bc_value' in tx_item else 0),
-                HistoryColumns.BALANCE:
-                    (tx_item['balance'].value if 'balance' in tx_item else 0),
-                HistoryColumns.FIAT_VALUE:
-                    tx_item['fiat_value'].value if 'fiat_value' in tx_item else None,
-                HistoryColumns.FIAT_ACQ_PRICE:
-                    tx_item['acquisition_price'].value if 'acquisition_price' in tx_item else None,
-                HistoryColumns.FIAT_CAP_GAINS:
-                    tx_item['capital_gain'].value if 'capital_gain' in tx_item else None,
-                HistoryColumns.TXID: tx_hash,
-                HistoryColumns.SHORT_ID: short_id,
-            }
-            return QVariant(d[col])
         if role == Qt.BackgroundRole:
             color = tx_item.get('offcolor', False)
             if not color: return
@@ -244,6 +260,9 @@ class HistoryModel(CustomModel, Logger):
         self.view = None  # type: HistoryList
         self.transactions = OrderedDictWithIndex()
         self.tx_status_cache = {}  # type: Dict[str, Tuple[int, str]]
+        # txid -> its keys in self.transactions. A txid has one row per asset
+        # it moves, so this is one-to-many.
+        self.txid_to_keys = defaultdict(list)  # type: Dict[str, List[Tuple[str, Optional[str]]]]
 
     def set_view(self, history_list: 'HistoryList'):
         # FIXME HistoryModel and HistoryList mutually depend on each other.
@@ -273,6 +292,15 @@ class HistoryModel(CustomModel, Logger):
     def should_show_capital_gains(self):
         return self.should_show_fiat() and self.window.config.FX_HISTORY_RATES_CAPITAL_GAINS
 
+    # A refresh tears down and rebuilds every row, and the sort proxy then
+    # re-sorts them all, which on a 15k-transaction wallet costs over a second
+    # of GUI thread. need_update is set by on_event_wallet_updated, i.e. by
+    # every wallet change, and timer_actions acts on it every 500ms -- so
+    # without a limit the rebuilds overlap and the window stops responding.
+    # ts_after=True makes `rate` the idle gap *after* each refresh returns, so
+    # the GUI is guaranteed time to paint and handle input no matter how long
+    # the refresh itself took. Calls are collated, and the last one still runs.
+    @rate_limited(1.0, ts_after=True)
     @profiler
     def refresh(self, reason: str):
         self.logger.info(f"refreshing... reason: {reason}")
@@ -343,11 +371,17 @@ class HistoryModel(CustomModel, Logger):
                 end_date = self.transactions.value_from_pos(len(self.transactions) - 1).get('date') or end_date
             self.view.years = [str(i) for i in range(start_date.year, end_date.year + 1)]
             self.view.period_combo.insertItems(1, self.view.years)
-        # update tx_status_cache
+        # update tx_status_cache. Keyed by bare txid: that is how
+        # HistoryNode.get_data_for_role looks it up, and get_tx_status depends
+        # only on the transaction, not on which asset's row is being drawn.
         self.tx_status_cache.clear()
-        for (txid, asset), tx_item in self.transactions.items():
-            tx_mined_info = self._tx_mined_info_from_tx_item(tx_item)
-            self.tx_status_cache[(txid, asset)] = self.window.wallet.get_tx_status(txid, tx_mined_info)
+        self.txid_to_keys.clear()
+        for key, tx_item in self.transactions.items():
+            txid = key[0]
+            self.txid_to_keys[txid].append(key)
+            if txid not in self.tx_status_cache:
+                tx_mined_info = self._tx_mined_info_from_tx_item(tx_item)
+                self.tx_status_cache[txid] = self.window.wallet.get_tx_status(txid, tx_mined_info)
         # update counter
         num_tx = len(set(v['txid'] for v in self.transactions.values()))
         if self.view:
@@ -377,21 +411,27 @@ class HistoryModel(CustomModel, Logger):
         self.dataChanged.emit(idx, idx, [Qt.DisplayRole, Qt.ForegroundRole])
 
     def update_tx_mined_status(self, tx_hash: str, tx_mined_info: TxMinedInfo):
-        try:
-            row = self.transactions.pos_from_key(tx_hash)
-            tx_item = self.transactions[tx_hash]
-        except KeyError:
+        # self.transactions is keyed (txid, asset), so a bare txid finds
+        # nothing; and one txid can own several rows, one per asset it moves.
+        keys = self.txid_to_keys.get(tx_hash)
+        if not keys:
             return
         self.tx_status_cache[tx_hash] = self.window.wallet.get_tx_status(tx_hash, tx_mined_info)
-        tx_item.update({
-            'confirmations':  tx_mined_info.conf,
-            'timestamp':      tx_mined_info.timestamp,
-            'txpos_in_block': tx_mined_info.txpos,
-            'date':           timestamp_to_datetime(tx_mined_info.timestamp),
-        })
-        topLeft = self.createIndex(row, 0)
-        bottomRight = self.createIndex(row, len(HistoryColumns) - 1)
-        self.dataChanged.emit(topLeft, bottomRight)
+        for key in keys:
+            try:
+                row = self.transactions.pos_from_key(key)
+                tx_item = self.transactions[key]
+            except KeyError:
+                continue
+            tx_item.update({
+                'confirmations':  tx_mined_info.conf,
+                'timestamp':      tx_mined_info.timestamp,
+                'txpos_in_block': tx_mined_info.txpos,
+                'date':           timestamp_to_datetime(tx_mined_info.timestamp),
+            })
+            topLeft = self.createIndex(row, 0)
+            bottomRight = self.createIndex(row, len(HistoryColumns) - 1)
+            self.dataChanged.emit(topLeft, bottomRight)
 
     def on_fee_histogram(self):
         for (tx_hash, asset), tx_item in list(self.transactions.items()):

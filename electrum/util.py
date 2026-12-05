@@ -516,6 +516,7 @@ def profiler(func=None, *, min_threshold: Union[int, float, None] = None):
     if func is None:  # to make "@profiler(...)" work. (in addition to bare "@profiler")
         return partial(profiler, min_threshold=min_threshold)
 
+    @functools.wraps(func)  # so decorators stacked above see the real name
     def do_profile(*args, **kw_args):
         name = func.__qualname__
         t0 = time.time()
