@@ -96,6 +96,12 @@ class AddressSynchronizer(Logger, EventListener):
         self.unconfirmed_tx = defaultdict(int)  # type: Dict[str, int]  # txid -> height. Access with self.lock.
         # thread local storage for caching stuff
         self.threadlocal_cache = threading.local()
+        # Bumped whenever an address becomes ours. add_transaction()'s result
+        # depends on which addresses are ours, so this is what says whether
+        # re-running it for a transaction we already hold could learn anything.
+        self._address_set_version = 0
+        # addr -> the version its whole server history was last processed at
+        self._hist_added_at_version = {}  # type: Dict[str, int]
 
         self.unverified_asset_metadata = {}  # type: Dict[str, Tuple[StrictAssetMetadata, Tuple[TxOutpoint, int], Optional[Tuple[TxOutpoint, int]], Optional[Tuple[TxOutpoint, int]]]]
         self.unconfirmed_asset_metadata = {}  # type: Dict[str, Tuple[StrictAssetMetadata, Tuple[TxOutpoint, int], Optional[Tuple[TxOutpoint, int]], Optional[Tuple[TxOutpoint, int]]]]
@@ -281,6 +287,10 @@ class AddressSynchronizer(Logger, EventListener):
     def add_address(self, address):
         if address not in self.db.history:
             self.db.history[address] = []
+            # our address set has grown, so add_transaction() can now learn
+            # more about transactions we already hold; see
+            # receive_history_callback
+            self._address_set_version += 1
         if self.synchronizer:
             self.synchronizer.add(address)
         self.up_to_date_changed()
@@ -565,6 +575,26 @@ class AddressSynchronizer(Logger, EventListener):
                         self.verifier.remove_spv_proof_for_tx(tx_hash)
             self.db.set_addr_history(addr, hist)
 
+        # The server resends an address's entire history whenever it changes,
+        # and this loop used to re-run add_transaction() over all of it every
+        # time. On an address with 15k transactions that blocked the event loop
+        # for ~16s per new payout -- holding up every other network task -- and
+        # a wallet still receiving payouts never caught up.
+        #
+        # add_transaction() is re-run deliberately, because "a transaction may
+        # need to be added several times, if our list of addresses has
+        # increased": its writes are a function of the transaction and of which
+        # addresses are ours, so for an unchanged address set it writes the same
+        # values back. So it is skipped for a transaction already in this
+        # address's history, as long as our address set has not grown since the
+        # last time this address's history was processed in full.
+        #
+        # The version is read once up front: if an address is added while this
+        # loop runs, the older value is recorded and the next response redoes
+        # the work rather than skipping it.
+        version = self._address_set_version
+        addresses_unchanged = self._hist_added_at_version.get(addr) == version
+
         for tx_hash, tx_height in hist:
             # add it in case it was previously unconfirmed
             self.add_unverified_or_unconfirmed_tx(tx_hash, tx_height)
@@ -572,11 +602,14 @@ class AddressSynchronizer(Logger, EventListener):
             tx = self.db.get_transaction(tx_hash)
             if tx is None:
                 continue
-            self.add_transaction(tx, allow_unrelated=True, is_new=False)
+            if not (addresses_unchanged and tx_hash in old_hist):
+                self.add_transaction(tx, allow_unrelated=True, is_new=False)
             # if we already had this tx, see if its height changed (e.g. local->unconfirmed)
             old_height = old_hist.get(tx_hash, None)
             if old_height is not None and old_height != tx_height:
                 util.trigger_callback('adb_tx_height_changed', self, tx_hash, old_height, tx_height)
+
+        self._hist_added_at_version[addr] = version
 
         # Store fees
         for tx_hash, fee_sat in tx_fees.items():
@@ -585,6 +618,7 @@ class AddressSynchronizer(Logger, EventListener):
     @profiler
     def load_local_history(self):
         self._history_local = {}  # type: Dict[str, Set[str]]  # address -> set(txid)
+        self._hist_added_at_version = {}  # rebuilt from scratch: process in full
         self._address_history_changed_events = defaultdict(asyncio.Event)  # address -> Event
         for txid in itertools.chain(self.db.list_txi(), self.db.list_txo()):
             self._add_tx_to_local_history(txid)

@@ -14,6 +14,28 @@ The correctness tests pin the behaviour the fix must preserve; the timing
 test is deliberately loose, sized so that the quadratic version misses it by
 more than an order of magnitude rather than by a hair.
 
+The second loop in the same method was worse. The server resends an
+address's entire history whenever it changes, and that loop re-ran
+add_transaction() over all of it every time:
+
+    for tx_hash, tx_height in hist:
+        ...
+        self.add_transaction(tx, allow_unrelated=True, is_new=False)
+
+On the same wallet that is ~15k calls per new payout, each one re-parsing
+the transaction's scripts and re-hashing them to scripthashes, and it left
+gaps of 8-16 seconds in the log with the event loop blocked throughout:
+
+    7.98 | synchronizer | receiving history RXt29... 15287
+   24.57 | address_synchronizer | ...:1 is non-deterministic
+
+add_transaction() is re-run on purpose -- "a transaction may need to be
+added several times, if our list of addresses has increased" -- but its
+writes are a function of the transaction and of which addresses are ours, so
+with an unchanged address set it writes the same values back. It is now
+skipped for a transaction already in the address's history, as long as no
+address has become ours since that history was last processed in full.
+
 Does not use ElectrumTestCase: its setUpClass calls constants.set_testnet(),
 which this fork does not define.
 """
@@ -114,6 +136,154 @@ class TestReceiveHistoryCallback(unittest.TestCase):
             elapsed, 3.0,
             f'receive_history_callback took {elapsed:.2f}s for {n} entries; '
             f'it is probably quadratic in history length again')
+
+
+class TestHistoryIsNotReprocessed(unittest.TestCase):
+    """add_transaction() must not be re-run over the whole history each time."""
+
+    def setUp(self):
+        from electrum import util
+        from electrum.simple_config import SimpleConfig
+        from electrum.wallet import restore_wallet_from_text
+        self.tmp = tempfile.mkdtemp(prefix='avn-adbreproc-')
+        self.loop, self._stop, self._thread = util.create_and_start_event_loop()
+        config = SimpleConfig({'electrum_path': self.tmp, 'offline': True})
+        d = restore_wallet_from_text(SEED, path=os.path.join(self.tmp, 'w'),
+                                     config=config)
+        self.wallet = d['wallet']
+        self.adb = self.wallet.adb
+        self.addr = self.wallet.get_receiving_addresses()[0]
+        self.added = []
+
+    def tearDown(self):
+        try:
+            self.loop.call_soon_threadsafe(self._stop.set_result, 1)
+            self._thread.join(timeout=5)
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _arm(self, hist):
+        """Make every tx of `hist` look known, and count the re-adds.
+
+        Seeding _history_local is what makes get_address_history() -- the
+        `old_hist` the skip is decided against -- report these txids, exactly
+        as a real add_transaction() would have done via
+        _add_tx_to_local_history.
+        """
+        txs = {tx_hash: f'tx:{tx_hash}' for tx_hash, _ in hist}
+        self.adb.db.get_transaction = lambda h: txs.get(h)
+        self.adb._history_local[self.addr] = set(txs)
+        for tx_hash, height in hist:
+            self.adb.add_unverified_or_unconfirmed_tx(tx_hash, height)
+        self.adb.add_transaction = self._count_add
+
+    def _count_add(self, tx, **kwargs):
+        self.added.append(tx)
+        return True
+
+    def _deliver(self, hist):
+        self.added.clear()
+        self.adb.receive_history_callback(self.addr, hist, {})
+        return len(self.added)
+
+    def test_first_response_processes_everything(self):
+        hist = _fake_hist(20)
+        self._arm(hist)
+        self.assertEqual(20, self._deliver(hist))
+
+    def test_unchanged_response_processes_nothing(self):
+        hist = _fake_hist(20)
+        self._arm(hist)
+        self._deliver(hist)
+        self.assertEqual(0, self._deliver(hist),
+                         'the whole history was re-added for no new information')
+
+    def test_only_the_new_transaction_is_processed(self):
+        hist = _fake_hist(20)
+        self._arm(hist)
+        self._deliver(hist)
+        new_tx = ('ab' * 32, 5_000_001)
+        grown = hist + [new_tx]
+        # the new tx is in the db but not yet in this address's local history
+        self.adb.db.get_transaction = (
+            lambda h, _known=dict([(t, f'tx:{t}') for t, _ in grown]): _known.get(h))
+        self.assertEqual(1, self._deliver(grown))
+        self.assertEqual([f'tx:{new_tx[0]}'], self.added)
+
+    def test_a_new_address_forces_a_full_pass(self):
+        """That is the documented reason add_transaction is re-run at all."""
+        hist = _fake_hist(20)
+        self._arm(hist)
+        self._deliver(hist)
+        self.assertEqual(0, self._deliver(hist))
+        self.adb.add_address('RXt29uFKBr8RnyUqyp7m71S4DXPtauYyXm')
+        self.assertEqual(20, self._deliver(hist),
+                         'a grown address set means add_transaction can learn '
+                         'more about transactions we already hold')
+
+    def test_re_adding_a_known_address_does_not_force_a_pass(self):
+        hist = _fake_hist(20)
+        self._arm(hist)
+        self._deliver(hist)
+        self.adb.add_address(self.addr)  # already ours
+        self.assertEqual(0, self._deliver(hist))
+
+    def test_load_local_history_forces_a_full_pass(self):
+        hist = _fake_hist(20)
+        self._arm(hist)
+        self._deliver(hist)
+        self.adb.load_local_history()
+        self._arm(hist)  # load_local_history() wiped _history_local
+        self.assertEqual(20, self._deliver(hist))
+
+    def test_height_change_is_still_reported(self):
+        """Skipping the re-add must not skip the height-changed callback."""
+        from electrum import util
+        hist = _fake_hist(10)
+        self._arm(hist)
+        self._deliver(hist)
+        seen = []
+
+        def on_height_changed(*args):
+            seen.append(args)
+
+        util.register_callback(on_height_changed, ['adb_tx_height_changed'])
+        try:
+            tx_hash, height = hist[0]
+            moved = [(tx_hash, height + 7)] + hist[1:]
+            self.assertEqual(0, self._deliver(moved))
+            # the callback is fired on the event loop; give it a moment
+            for _ in range(50):
+                if seen:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(seen, 'adb_tx_height_changed was not fired')
+            self.assertEqual(height + 7, seen[0][-1])
+        finally:
+            util.unregister_callback(on_height_changed)
+
+    def test_dropped_txs_are_still_unpinned(self):
+        """The first loop must keep working alongside the skip."""
+        hist = _fake_hist(20)
+        self._arm(hist)
+        self._deliver(hist)
+        kept, dropped = hist[:12], hist[12:]
+        self._deliver(kept)
+        for tx_hash, _ in dropped:
+            self.assertNotIn(tx_hash, self.adb.unverified_tx)
+
+    def test_large_history_is_cheap_the_second_time(self):
+        n = 15_287  # the reported wallet
+        hist = _fake_hist(n, seed=3)
+        self._arm(hist)
+        self._deliver(hist)
+        t0 = time.perf_counter()
+        count = self._deliver(hist)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(0, count)
+        self.assertLess(elapsed, 3.0,
+                        f'an unchanged {n}-entry history took {elapsed:.2f}s')
 
 
 if __name__ == '__main__':
