@@ -18,7 +18,10 @@ from .util import ByteReader
 
 # https://github.com/AvianNetwork/Avian/blob/master/src/assets/assets.cpp
 
-MAX_NAME_LENGTH = 32
+# Avian Core's assets.cpp has 31 here, and this file mirrors that file's
+# checks one for one. At 32 every limit derived from it was one character
+# too generous, so the wallet accepted names the network rejects.
+MAX_NAME_LENGTH = 31
 MAX_CHANNEL_NAME_LENGTH = 12
 MIN_ASSET_LENGTH = 3
 MAX_VERIFIER_STRING_LENGTH = 0x4c - 1
