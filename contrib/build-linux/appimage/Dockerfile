@@ -16,6 +16,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # archive's GPG signature, which is what actually authenticates a package.
 COPY apt.sources.list /etc/apt/sources.list
 COPY apt.preferences /etc/apt/preferences.d/snapshot
+COPY apt.conf /etc/apt/apt.conf.d/99-snapshot
 
 RUN apt-get update -q && \
     apt-get install -qy --allow-downgrades \
