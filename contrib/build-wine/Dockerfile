@@ -1,10 +1,12 @@
 FROM debian:bullseye@sha256:43ef0c6c3585d5b406caa7a0f232ff5a19c1402aeb415f68bcd1cf9d10180af8
 
-# need ca-certificates before using snapshot packages
-RUN apt update -qq > /dev/null && apt install -qq --yes --no-install-recommends \
-    ca-certificates
-
-# pin the distro packages.
+# Pin the distro packages. These sources are http, not https, because apt cannot
+# speak https until ca-certificates is installed -- and the step that used to
+# install it first ("apt install ca-certificates" against the base image's own
+# sources) no longer works: bullseye has left the live Debian mirrors, so those
+# fetches now 404. Taking ca-certificates from the pinned snapshot below instead
+# makes the certificate set reproducible as well. apt still verifies the
+# archive's GPG signature, which is what actually authenticates a package.
 COPY apt.sources.list /etc/apt/sources.list
 COPY apt.preferences /etc/apt/preferences.d/snapshot
 
@@ -14,6 +16,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN dpkg --add-architecture i386 && \
     apt-get update -q && \
     apt-get install -qy --allow-downgrades \
+        ca-certificates \
         wget \
         gnupg2 \
         dirmngr \

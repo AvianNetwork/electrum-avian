@@ -7,16 +7,19 @@ FROM debian:buster@sha256:233c3bbc892229c82da7231980d50adceba4db56a08c0b7053a485
 ENV LC_ALL=C.UTF-8 LANG=C.UTF-8
 ENV DEBIAN_FRONTEND=noninteractive
 
-# need ca-certificates before using snapshot packages
-RUN apt update -qq > /dev/null && apt install -qq --yes --no-install-recommends \
-    ca-certificates
-
-# pin the distro packages
+# Pin the distro packages. These sources are http, not https, because apt cannot
+# speak https until ca-certificates is installed -- and the step that used to
+# install it first ("apt install ca-certificates" against the base image's own
+# sources) no longer works: buster has left the live Debian mirrors, so those
+# fetches now 404. Taking ca-certificates from the pinned snapshot below instead
+# makes the certificate set reproducible as well. apt still verifies the
+# archive's GPG signature, which is what actually authenticates a package.
 COPY apt.sources.list /etc/apt/sources.list
 COPY apt.preferences /etc/apt/preferences.d/snapshot
 
 RUN apt-get update -q && \
     apt-get install -qy --allow-downgrades \
+        ca-certificates \
         sudo \
         cmake \
         g++ \
