@@ -39,12 +39,22 @@ RUN dpkg --add-architecture i386 && \
     apt-get autoremove -y && \
     apt-get clean
 
-RUN wget -nc https://dl.winehq.org/wine-builds/Release.key && \
-        echo "c51bcb8cc4a12abfbd7c7660eaf90f49674d15e222c262f27e6c96429111b822 Release.key" | sha256sum -c - && \
-        apt-key add Release.key && \
-        rm Release.key && \
-    wget -nc https://dl.winehq.org/wine-builds/winehq.key && \
-        echo "78b185fabdb323971d13bd329fefc8038e08559aa51c4996de18db0639a51df6 winehq.key" | sha256sum -c - && \
+# WineHQ's package signing key, pinned by fingerprint instead of by the digest
+# of the key file. A key file's bytes change whenever it is re-exported -- one
+# added signature or a refreshed expiry is enough -- and that is exactly what
+# broke this build: the file still holds the same key, so a digest mismatch
+# said nothing about its authenticity. The fingerprint is the key's identity.
+# This is the key WineHQ publishes, and the key that actually signs the
+# repository: dists/bullseye/InRelease carries its signature, issuer
+# wine-devel@winehq.org.
+#
+# The Release.key fetched here before belonged to "Sebastian Lackner (WineHQ
+# packages)" and expired on 2025-11-20. It signs nothing in the repository, so
+# it is no longer installed.
+RUN wget -nc https://dl.winehq.org/wine-builds/winehq.key && \
+        gpg --show-keys --with-colons winehq.key \
+            | awk -F: '$1=="fpr"{print $10}' \
+            | grep -qx "D43F640145369C51D786DDEA76F1A20FF987672F" && \
         apt-key add winehq.key && \
         rm winehq.key && \
     apt-add-repository https://dl.winehq.org/wine-builds/debian/ && \
