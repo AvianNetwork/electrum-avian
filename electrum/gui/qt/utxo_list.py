@@ -89,16 +89,27 @@ class UTXOList(MyTreeView):
 
     @profiler(min_threshold=0.05)
     def update(self):
-        # not calling maybe_defer_update() as it interferes with coincontrol status bar
         utxos = self.wallet.get_utxos()
         utxos.sort(key=lambda x: x.block_height, reverse=True)
+        # Everything the coincontrol status bar reads lives in _spend_set and
+        # _utxo_dict, not in the model, so reconcile those first and unconditionally.
+        # Deferring the whole method is what used to "interfere with the coincontrol
+        # status bar": it left _utxo_dict holding coins that had since been spent.
         self._maybe_reset_coincontrol(utxos)
-        self._utxo_dict = {}
+        self._utxo_dict = {utxo.prevout.to_str(): utxo for utxo in utxos}
+        self.num_coins_label.setText(_('{} unspent transaction outputs').format(len(utxos)))
+        self.update_coincontrol_bar()
+        # Rebuilding the rows below costs seconds on a wallet with many coins --
+        # mostly in refresh_row's get_num_parents lookup -- and update_tabs calls us
+        # on the GUI thread for every new transaction, so that time is a frozen
+        # window. The rows only matter to someone looking at them: when this tab is
+        # hidden, leave them and let showEvent rebuild on the way back in.
+        if self.maybe_defer_update():
+            return
         self.model().clear()
         self.update_headers(self.__class__.headers)
         for idx, utxo in enumerate(utxos):
             name = utxo.prevout.to_str()
-            self._utxo_dict[name] = utxo
             labels = [""] * len(self.Columns)
             amount_str = self.main_window.format_amount(
                 utxo.value_sats(asset_aware=True), whitespaces=True)
@@ -120,8 +131,6 @@ class UTXOList(MyTreeView):
             self.model().insertRow(idx, utxo_item)
             self.refresh_row(name, idx)
         self.filter()
-        self.update_coincontrol_bar()
-        self.num_coins_label.setText(_('{} unspent transaction outputs').format(len(utxos)))
 
     def update_coincontrol_bar(self):
         # update coincontrol status bar
