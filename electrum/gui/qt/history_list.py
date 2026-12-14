@@ -43,6 +43,7 @@ from PyQt5.QtWidgets import (QMenu, QHeaderView, QLabel, QMessageBox,
 
 from electrum.gui import messages
 from electrum.asset import ASSET_OWNER_IDENTIFIER
+from electrum import constants
 from electrum.address_synchronizer import TX_HEIGHT_LOCAL, TX_HEIGHT_FUTURE
 from electrum.i18n import _
 from electrum.util import (block_explorer_URL, profiler, TxMinedInfo,
@@ -409,6 +410,59 @@ class HistoryModel(CustomModel, Logger):
             tx_hash=txid, amount_sat=value, fx=self.window.fx, tx_fee=fee.value if fee else None)
         tx_item.update(fiat_fields)
         self.dataChanged.emit(idx, idx, [Qt.DisplayRole, Qt.ForegroundRole])
+
+    def refresh_status(self) -> None:
+        """Re-read confirmation counts in place, without rebuilding the model.
+
+        A new block changes nothing about which transactions exist or what they
+        moved -- only how deeply buried they are. refresh() answers that by
+        discarding every row, rebuilding the tree and letting the sort proxy
+        re-sort it, which costs seconds of frozen GUI on a large wallet, and it
+        used to run on every block. Every other list in refresh_tabs settles for
+        re-reading the rows it already has; so does this.
+
+        Reordering is not this method's job, and does not need to be: a
+        transaction only moves when it gains a timestamp, which happens when it
+        is verified, and verification already reaches a full refresh by way of
+        wallet_updated.
+        """
+        assert self.window.gui_thread == threading.current_thread(), 'must be called from GUI thread'
+        if not self.transactions:
+            return
+        wallet = self.window.wallet
+        local_height = wallet.adb.get_local_height()
+        # Past this depth get_tx_status is a fixed point: the coinbase branch has
+        # fallen through to the ordinary one, so status is 3+min(conf,6)==9 and
+        # the string is the transaction's timestamp. Such a row cannot change
+        # again however many blocks arrive, and on a wallet with a long history
+        # that is nearly all of them.
+        settled_conf = max(6, constants.net.COINBASE_MATURITY)
+        for txid, keys in list(self.txid_to_keys.items()):
+            if not keys:
+                continue
+            tx_item = self.transactions.get(keys[0])
+            if tx_item is None:
+                continue
+            conf = tx_item.get('confirmations') or 0
+            if conf >= settled_conf:
+                # Nothing to redraw, but the count itself is read by the status
+                # tooltip and by the csv export, so keep it current. A
+                # transaction this deep is verified, and for a verified
+                # transaction this is exactly what get_tx_height computes --
+                # without taking the adb lock once per transaction to find out.
+                height = tx_item.get('height') or 0
+                if height > 0:
+                    new_conf = max(local_height - height + 1, 0)
+                    for key in keys:
+                        item = self.transactions.get(key)
+                        if item is not None:
+                            item['confirmations'] = new_conf
+                continue
+            tx_mined_info = wallet.adb.get_tx_height(txid)
+            if tx_mined_info.conf == conf:
+                continue
+            # updates the status cache, every row of this txid, and the view
+            self.update_tx_mined_status(txid, tx_mined_info)
 
     def update_tx_mined_status(self, tx_hash: str, tx_mined_info: TxMinedInfo):
         # self.transactions is keyed (txid, asset), so a bare txid finds

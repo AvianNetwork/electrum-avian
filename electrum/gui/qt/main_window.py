@@ -472,8 +472,11 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
 
     @qt_event_listener
     def on_event_blockchain_updated(self, *args):
-        # update the number of confirmations in history
-        self.refresh_tabs()
+        # update the number of confirmations in history. A new block moves
+        # nothing but the confirmation counts, so this must not rebuild the
+        # history model: on a wallet with a long history that cost seconds of
+        # frozen GUI, on every block.
+        self.refresh_tabs(history_status_only=True)
 
     @qt_event_listener
     def on_event_on_quotes(self, *args):
@@ -1071,8 +1074,14 @@ class ElectrumWindow(QMainWindow, MessageBoxMixin, Logger, QtEventListener):
         self.atomic_swap_tab.update()
         self.update_completions()
 
-    def refresh_tabs(self, wallet=None):
-        self.history_model.refresh('refresh_tabs')
+    def refresh_tabs(self, wallet=None, *, history_status_only: bool = False):
+        # history_status_only: the caller knows that only confirmation counts
+        # have moved, so the history model can re-read its rows instead of
+        # rebuilding them. Everything else here already works that way.
+        if history_status_only:
+            self.history_model.refresh_status()
+        else:
+            self.history_model.refresh('refresh_tabs')
         self.receive_tab.request_list.refresh_all()
         self.send_tab.invoice_list.refresh_all()
         self.address_list.refresh_all()
