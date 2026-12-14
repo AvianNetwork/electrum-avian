@@ -123,6 +123,7 @@ class FakeWallet:
         self.adb = adb
         self._history = history
         self._last_full_history = None
+        self._full_history_cache = {}
         self._tx_parents_cache = {}
         self._addr_sent_cache = {}
         self._tx_parents_incomplete = set()
@@ -366,7 +367,9 @@ class TestCaching(unittest.TestCase):
         self.assertTrue(wallet._addr_sent_cache)
         self.assertTrue(wallet._tx_parents_incomplete)
         self.assertTrue(wallet._num_parents)
+        wallet._full_history_cache['sentinel'] = object()
         wallet.clear_tx_parents_cache()
+        self.assertFalse(wallet._full_history_cache)
         self.assertFalse(wallet._tx_parents_cache)
         self.assertFalse(wallet._addr_sent_cache)
         self.assertFalse(wallet._tx_parents_incomplete)

@@ -343,6 +343,9 @@ class Abstract_Wallet(ABC, Logger, EventListener):
         self.lock = self.adb.lock
         self.transaction_lock = self.adb.transaction_lock
         self._last_full_history = None
+        # (domain, include_fiat) -> the history get_full_history built for it.
+        # See get_full_history for what invalidates this, and why fiat is left out.
+        self._full_history_cache = {}
         # txid -> (parents, uncles, whether address reuse was fully scanned)
         self._tx_parents_cache = {}
         # address -> get_addr_io(address)[1]; see _get_addr_sent()
@@ -454,6 +457,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             self._tx_parents_incomplete.clear()
             self._num_parents.clear()
             self._last_full_history = None
+            self._full_history_cache.clear()
 
     @event_listener
     def on_event_adb_swap_unredeemed(self, adb, swap_id: str):
@@ -510,6 +514,11 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             self.logger.info(f'set_up_to_date: {up_to_date}')
 
     @event_listener
+    def on_event_blockchain_updated(self, *args):
+        # every mined transaction's confirmation count just moved
+        self._invalidate_full_history_cache()
+
+    @event_listener
     def on_event_adb_added_tx(self, adb, tx_hash: str, tx: Transaction):
         if self.adb != adb:
             return
@@ -532,6 +541,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     def on_event_adb_added_verified_tx(self, adb, tx_hash):
         if adb != self.adb:
             return
+        self._invalidate_full_history_cache()
         self._update_invoices_and_reqs_touched_by_tx(tx_hash)
         tx_mined_status = self.adb.get_tx_height(tx_hash)
         util.trigger_callback('verified', self, tx_hash, tx_mined_status)
@@ -540,6 +550,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
     def on_event_adb_removed_verified_tx(self, adb, tx_hash):
         if adb != self.adb:
             return
+        self._invalidate_full_history_cache()
         self._update_invoices_and_reqs_touched_by_tx(tx_hash)
 
     def clear_history(self):
@@ -631,6 +642,7 @@ class Abstract_Wallet(ABC, Logger, EventListener):
                     self._labels.pop(name)
                     changed = True
         if changed:
+            self._invalidate_full_history_cache()
             run_hook('set_label', self, name, text)
         return changed
 
@@ -708,6 +720,12 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
     def add_asset_regex_to_blacklist_for_asset(self, asset: str):
         self.db.add_asset_blacklist_regex(self._regex_for_asset(asset))
+        self._invalidate_full_history_cache()
+
+    def _invalidate_full_history_cache(self) -> None:
+        with self.lock:
+            self._full_history_cache.clear()
+            self._last_full_history = None
 
     def _regex_for_asset(self, asset: str):
         return f'^{re.escape(asset)}$'
@@ -1336,6 +1354,60 @@ class Abstract_Wallet(ABC, Logger, EventListener):
 
     @profiler
     def get_full_history(self, fx=None, *, onchain_domain=None, include_fiat=False):
+        """The wallet's history, one item per (txid, asset), in display order.
+
+        Cached, because building it is not cheap -- adb.get_history alone walks
+        every transaction's deltas and then re-derives the whole balance as a
+        sanity check -- and more than one consumer asks for it per update: the
+        history model rebuilds its rows from it, and get_tx_parents wants the
+        same thing to decide which transactions are the wallet's own.
+
+        Invalidated wherever anything it reads changes: transactions added or
+        removed and the tx-parents caches cleared with them, verification (which
+        sets a transaction's height, timestamp and so its position), a new block
+        (every confirmation count), a label (copied into each item) and the asset
+        blacklist (which decides whether a row exists at all).
+
+        include_fiat=True is never cached. Those items carry values converted at
+        the current rate, so they go stale on every quote rather than on any
+        wallet change, and on_fx_history already forces a refresh when that
+        happens -- there is nothing to be gained by tracking it here.
+
+        Callers mutate what they get back: the history model writes balances and
+        confirmation counts into the items. So a hit returns a copy, which also
+        keeps `transactions == self.transactions` in HistoryModel.refresh an
+        honest comparison of contents rather than an object against itself.
+        """
+        cache_key = (
+            tuple(onchain_domain) if onchain_domain is not None else None,
+            bool(include_fiat),
+        )
+        if not include_fiat:
+            with self.lock:
+                cached = self._full_history_cache.get(cache_key)
+            if cached is not None:
+                return self._copy_full_history(cached)
+        history = self._compute_full_history(
+            fx, onchain_domain=onchain_domain, include_fiat=include_fiat)
+        if not include_fiat:
+            with self.lock:
+                self._full_history_cache[cache_key] = history
+            return self._copy_full_history(history)
+        return history
+
+    @staticmethod
+    def _copy_full_history(history: 'OrderedDictWithIndex') -> 'OrderedDictWithIndex':
+        copied = OrderedDictWithIndex()
+        for key, tx_item in history.items():
+            item = dict(tx_item)
+            children = item.get('children')
+            if children is not None:
+                item['children'] = [dict(child) for child in children]
+            copied[key] = item
+        return copied
+
+    @profiler
+    def _compute_full_history(self, fx=None, *, onchain_domain=None, include_fiat=False):
         transactions_tmp = OrderedDictWithIndex()
         # add on-chain txns
         onchain_history = self.get_onchain_history(domain=onchain_domain)
