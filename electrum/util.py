@@ -1213,6 +1213,35 @@ def setup_thread_excepthook():
     threading.Thread.__init__ = init
 
 
+async def run_in_non_daemon_thread(func, *args):
+    """Run a blocking function in a worker thread and await its result.
+
+    Like aiorpcx's run_in_thread, but the thread's daemon flag is pinned here
+    rather than inherited from whatever executor the loop happens to hold.
+    JsonDB._write refuses to run on a daemon thread: it logs a warning and
+    returns. So handing a db write to a daemon thread does not fail loudly, it
+    silently never saves the wallet, and that is not a property to leave resting
+    on an implementation detail of the default executor (whose threads were
+    themselves daemon threads until python 3.9, see bpo-39812). Being explicit
+    also means the interpreter joins an in-flight write at shutdown rather than
+    killing it partway through.
+    """
+    loop = asyncio.get_event_loop()
+    fut = loop.create_future()
+
+    def thread_target():
+        try:
+            res = func(*args)
+        except BaseException as e:
+            loop.call_soon_threadsafe(fut.set_exception, e)
+        else:
+            loop.call_soon_threadsafe(fut.set_result, res)
+
+    # non-daemon, so the interpreter waits for an in-flight write at shutdown
+    threading.Thread(target=thread_target, daemon=False).start()
+    return await fut
+
+
 def send_exception_to_crash_reporter(e: BaseException):
     from .base_crash_reporter import send_exception_to_crash_reporter
 

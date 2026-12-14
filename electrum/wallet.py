@@ -59,7 +59,8 @@ from .util import (NotEnoughFunds, UserCancelled, profiler, OldTaskGroup, ignore
                    format_satoshis, format_fee_satoshis, NoDynamicFeeEstimates, NoQualifiedAddress,
                    WalletFileException, BitcoinException,
                    InvalidPassword, format_time, timestamp_to_datetime, Satoshis,
-                   Fiat, bfh, TxMinedInfo, quantize_feerate, OrderedDictWithIndex)
+                   Fiat, bfh, TxMinedInfo, quantize_feerate, OrderedDictWithIndex,
+                   run_in_non_daemon_thread)
 from .simple_config import SimpleConfig, FEE_RATIO_HIGH_WARNING, FEERATE_WARNING_HIGH_FEE
 from .bitcoin import COIN, TYPE_ADDRESS, opcodes
 from .bitcoin import (is_address, address_to_script, is_minikey, relayfee, dust_threshold, b58_address_to_hash160, is_b58_address)
@@ -495,7 +496,12 @@ class Abstract_Wallet(ABC, Logger, EventListener):
             self._up_to_date = up_to_date
         if up_to_date:
             self.adb.reset_netrequest_counters()  # sync progress indicator
-            self.save_db()
+            # Serialising the db is CPU- and disk-bound, and on a large wallet it
+            # takes seconds (180MB of json is about 3s). This is an async event
+            # listener, so writing here directly blocked the asyncio loop -- and
+            # with it every interface, the synchronizer and the verifier -- for
+            # that whole time, stalling header and history fetches behind a save.
+            await run_in_non_daemon_thread(self.save_db)
         # fire triggers
         if status_changed or up_to_date:  # suppress False->False transition, as it is spammy
             util.trigger_callback('wallet_updated', self)
